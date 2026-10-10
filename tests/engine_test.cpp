@@ -1,5 +1,6 @@
 #include "engine.hpp"
 #include "test_utils.hpp"
+#include <cstddef>
 #include <filesystem>
 #include <gtest/gtest.h>
 #include <string>
@@ -224,5 +225,63 @@ TEST(EngineTest, CompactionWithOnlyTombstonesPublishesL1File) {
     EXPECT_EQ(reopened_engine.get("key1"), std::nullopt);
   }
 }
+// The tests below pin the memtable flush threshold at 10 bytes. Memtable size
+// is key bytes plus value bytes, so put("key1", "value1") reaches exactly 10
+// bytes and flushes to an SSTable, while a later remove("key1") adds only the
+// 4-byte key and its tombstone stays in the memtable above the flushed value.
+constexpr std::size_t flush_on_ten_bytes = 10;
+
+// DISABLED until memtable lookups distinguish a tombstone from a missing key.
+// Today Memtable::get() returns std::nullopt for both, so Engine::get() falls
+// through to the older SSTable and returns the deleted value. Remove the
+// DISABLED_ prefix in the commit that fixes it.
+TEST(EngineTest, DISABLED_MemtableTombstoneShadowsOlderSSTableValue) {
+  const test::TempDir dir;
+  const std::string temp_dir = dir.path().string();
+
+  Engine engine(temp_dir, flush_on_ten_bytes);
+  engine.put("key1", "value1");
+  ASSERT_EQ(test::count_sstables(temp_dir, 0), 1u)
+      << "The value should have been flushed to an SSTable";
+  engine.remove("key1");
+  ASSERT_EQ(test::count_sstables(temp_dir, 0), 1u)
+      << "The tombstone should still be in the memtable";
+
+  EXPECT_EQ(engine.get("key1"), std::nullopt);
+}
+
+// DISABLED for the same reason as MemtableTombstoneShadowsOlderSSTableValue.
+// The tombstone must hide values at every older level, not just level 0.
+TEST(EngineTest, DISABLED_MemtableTombstoneShadowsCompactedLevelOneValue) {
+  const test::TempDir dir;
+  const std::string temp_dir = dir.path().string();
+
+  Engine engine(temp_dir, flush_on_ten_bytes);
+  for (int i = 1; i <= 4; ++i) {
+    engine.put("key" + std::to_string(i), "value" + std::to_string(i));
+  }
+  ASSERT_TRUE(test::wait_for_compaction(temp_dir))
+      << "Compaction did not complete within the timeout";
+  engine.remove("key2");
+
+  EXPECT_EQ(engine.get("key2"), std::nullopt);
+  EXPECT_EQ(engine.get("key1"), "value1");
+}
+
+// Passes today; guards the fix against treating any memtable entry for a
+// previously deleted key as a tombstone.
+TEST(EngineTest, PutAfterMemtableTombstoneReturnsNewValue) {
+  const test::TempDir dir;
+  const std::string temp_dir = dir.path().string();
+
+  Engine engine(temp_dir, flush_on_ten_bytes);
+  engine.put("key1", "value1");
+  engine.remove("key1");
+  engine.put("key1", "v2"); // 6 bytes in total, so this stays in the memtable.
+  ASSERT_EQ(test::count_sstables(temp_dir, 0), 1u);
+
+  EXPECT_EQ(engine.get("key1"), "v2");
+}
+
 } // namespace
 } // namespace kv
