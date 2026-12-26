@@ -36,8 +36,8 @@ Memtable::lookup(const std::string &key) const {
   if (it == data_.end()) {
     return std::nullopt;
   }
-  // Wraps the stored optional rather than copying it across, so a tombstone
-  // comes back as an engaged outer optional holding std::nullopt.
+  // The outer optional is always engaged here, so a tombstone comes back as an
+  // engaged optional holding std::nullopt.
   return it->second;
 }
 

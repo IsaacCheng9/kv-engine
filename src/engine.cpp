@@ -11,6 +11,7 @@
 #include <optional>
 #include <shared_mutex>
 #include <string>
+#include <utility>
 
 namespace kv {
 
@@ -157,7 +158,7 @@ std::optional<std::string> Engine::get(const std::string &key) const {
   // hide older values on disk. Only fall through if the key is missing.
   auto memtable_result = memtable_.lookup(key);
   if (memtable_result.has_value()) {
-    return *memtable_result;
+    return std::move(*memtable_result);
   }
 
   for (std::size_t level = 0; level < level_files_.size(); ++level) {
