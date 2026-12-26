@@ -27,6 +27,7 @@
 #include <sys/file.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
+#include <sys/types.h>
 #include <sys/wait.h>
 #include <system_error>
 #include <type_traits>
@@ -35,25 +36,66 @@
 
 namespace {
 
-// How many of the next flock() calls to fail, and the errno to fail them with.
-int flock_failures = 0;
-int flock_error = 0;
+// How many of the next calls to a function to fail, and the errno to set.
+struct PendingFailures {
+  int count = 0;
+  int error = 0;
+
+  // Set errno and return true if the current call should fail.
+  bool take() noexcept {
+    if (count == 0) {
+      return false;
+    }
+    --count;
+    errno = error;
+    return true;
+  }
+};
+
+PendingFailures flock_failures;
+PendingFailures ftruncate_failures;
+
+// Fail the next `count` calls to one function, and cancel any that are left
+// when the scope ends so that they can't affect a later test.
+class FailureInjector {
+public:
+  FailureInjector(PendingFailures &pending, int count, int error)
+      : pending_(pending) {
+    pending_ = {.count = count, .error = error};
+  }
+
+  ~FailureInjector() { pending_ = {}; }
+
+  FailureInjector(const FailureInjector &) = delete;
+  FailureInjector &operator=(const FailureInjector &) = delete;
+
+private:
+  PendingFailures &pending_;
+};
 
 } // namespace
 
-// Stand in for flock() in the engine library, which is linked statically, so
-// that tests can force errors a real file system rarely returns. Forward every
-// other call to the real function. The exception specification copies the
-// system header's, which differs between platforms.
+// Stand in for system calls in the engine library, which is linked statically,
+// so that tests can force errors a real file system rarely returns. Forward
+// every other call to the real function. The exception specifications copy the
+// system headers', which differ between platforms.
 extern "C" int flock(int fd, int operation) noexcept(noexcept(::flock(0, 0))) {
-  if (flock_failures > 0) {
-    --flock_failures;
-    errno = flock_error;
+  if (flock_failures.take()) {
     return -1;
   }
   static const auto real_flock =
       reinterpret_cast<int (*)(int, int)>(dlsym(RTLD_NEXT, "flock"));
   return real_flock(fd, operation);
+}
+
+extern "C" int ftruncate(int fd,
+                         off_t length) noexcept(noexcept(::ftruncate(0, 0))) {
+  if (ftruncate_failures.take()) {
+    return -1;
+  }
+  static const auto real_ftruncate =
+      reinterpret_cast<int (*)(int, off_t)>(dlsym(RTLD_NEXT, "ftruncate"));
+  return real_ftruncate(fd, length);
 }
 
 namespace kv {
@@ -283,6 +325,22 @@ TEST(DirectoryLockTest, FailureToRecordPidStillAcquiresLock) {
                   data_dir));
 }
 
+TEST(DirectoryLockTest, FailureToClearStalePidStillAcquiresLock) {
+  const test::TempDir dir;
+  const std::string data_dir = dir.path().string();
+  write_file(dir.file("LOCK"), "123\n");
+
+  const FailureInjector injector(ftruncate_failures, 1, EIO);
+  const DirectoryLock owner(data_dir);
+  EXPECT_EQ(ftruncate_failures.count, 0);
+
+  // The previous owner's PID remains, so the message names the wrong process,
+  // but the directory is still protected.
+  EXPECT_EQ(rejection_message(data_dir),
+            std::format("Data directory '{}' is already in use (owner PID 123)",
+                        data_dir));
+}
+
 TEST(DirectoryLockTest, DeadOwnerDoesNotBlockNextOwner) {
   const test::TempDir dir;
   const std::string data_dir = dir.path().string();
@@ -363,14 +421,14 @@ TEST(DirectoryLockTest, SelfMoveAssignmentKeepsOwnership) {
 TEST(DirectoryLockTest, DescriptorIsClosedOnExec) {
   const test::TempDir dir;
   const DirectoryLock lock(dir.path().string());
-  struct stat lock_file {};
+  struct stat lock_file = {};
   ASSERT_EQ(stat(dir.file("LOCK").c_str(), &lock_file), 0);
 
   // Find the lock's descriptor by inode, as DirectoryLock does not expose it.
   // New descriptors take the lowest free number, so it is within this range.
   int matches = 0;
   for (int fd = 0; fd < 1024; ++fd) {
-    struct stat open_file {};
+    struct stat open_file = {};
     if (fstat(fd, &open_file) == 0 && open_file.st_dev == lock_file.st_dev &&
         open_file.st_ino == lock_file.st_ino) {
       ++matches;
@@ -398,19 +456,17 @@ TEST(DirectoryLockTest, InterruptedLockIsRetried) {
   const test::TempDir dir;
   const std::string data_dir = dir.path().string();
 
-  flock_error = EINTR;
-  flock_failures = 2;
+  const FailureInjector injector(flock_failures, 2, EINTR);
   const DirectoryLock lock(data_dir);
 
-  EXPECT_EQ(flock_failures, 0);
+  EXPECT_EQ(flock_failures.count, 0);
   EXPECT_TRUE(rejection_message(data_dir).has_value());
 }
 
 TEST(DirectoryLockTest, FailedLockIsNotReportedAsInUse) {
   const test::TempDir dir;
 
-  flock_error = ENOLCK;
-  flock_failures = 1;
+  const FailureInjector injector(flock_failures, 1, ENOLCK);
   try {
     const DirectoryLock lock(dir.path().string());
     FAIL() << "Continued without holding the lock";
