@@ -2,14 +2,15 @@
 #include "test_utils.hpp"
 #include "wal.hpp"
 #include <array>
-#include <csignal>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <fcntl.h>
 #include <filesystem>
 #include <fstream>
 #include <gtest/gtest.h>
 #include <iterator>
+#include <signal.h>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -574,6 +575,23 @@ TEST(WALTest, ReplayRepairsLogWithNoGoodRecords) {
 
   EXPECT_EQ(memtable.size(), 0U);
   EXPECT_EQ(std::filesystem::file_size(path), 0U);
+}
+
+TEST(WALTest, ReplayRepairsTailWhenStderrIsUnwritable) {
+  // Writing to a read-only descriptor fails, as it can for a log file on a
+  // full disk.
+  const int saved_stderr = dup(STDERR_FILENO);
+  ASSERT_NE(saved_stderr, -1);
+  const int read_only_fd = open("/dev/null", O_RDONLY);
+  ASSERT_NE(read_only_fd, -1);
+  ASSERT_NE(dup2(read_only_fd, STDERR_FILENO), -1);
+  close(read_only_fd);
+
+  expect_tail_repaired("corrupt");
+
+  EXPECT_NE(dup2(saved_stderr, STDERR_FILENO), -1);
+  close(saved_stderr);
+  std::clearerr(stderr);
 }
 
 TEST(WALTest, ReplayDoesNotTruncateCleanLog) {

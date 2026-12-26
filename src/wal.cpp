@@ -254,9 +254,14 @@ void WAL::replay(Memtable &memtable) {
   while (last_good_offset < file_size) {
     const auto record = read_record(fd_, last_good_offset, file_size);
     if (!record) {
-      std::println(
-          stderr, "WAL replay: {} at offset {}, discarding the last {} bytes.",
-          record.error(), last_good_offset, file_size - last_good_offset);
+      // Printing throws if stderr cannot be written, for example when it goes
+      // to a file on a full disk. That must not stop the repair.
+      try {
+        std::println(
+            stderr,
+            "WAL replay: {} at offset {}, discarding the last {} bytes.",
+            record.error(), last_good_offset, file_size - last_good_offset);
+      } catch (const std::system_error &) {}
       truncate_log(fd_, static_cast<off_t>(last_good_offset));
       return;
     }
