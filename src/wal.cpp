@@ -10,6 +10,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <sys/types.h>
 #include <system_error>
 #include <unistd.h>
 #include <zlib.h>
@@ -51,6 +52,20 @@ void sync_file(int fd) {
     if (errno != EINTR) {
       throw_errno("WAL fsync failed");
     }
+  }
+}
+
+// Cut the log down to its first `size` bytes and sync the new length, so that
+// the bytes removed cannot come back after a crash.
+void truncate_log(int fd, off_t size) {
+  if (ftruncate(fd, size) == -1) {
+    throw_errno("WAL ftruncate failed");
+  }
+  sync_file(fd);
+  // `O_APPEND` writes always go to the end of the file, but do not leave the
+  // descriptor's offset pointing past it.
+  if (lseek(fd, size, SEEK_SET) == -1) {
+    throw_errno("WAL lseek failed");
   }
 }
 
@@ -185,11 +200,5 @@ void WAL::replay(Memtable &memtable) {
   }
 }
 
-void WAL::clear() {
-  // Truncate the file to clear it.
-  if (ftruncate(fd_, 0) == -1) {
-    throw std::runtime_error("Failed to truncate WAL file");
-  }
-  lseek(fd_, 0, SEEK_SET);
-}
+void WAL::clear() { truncate_log(fd_, 0); }
 } // namespace kv

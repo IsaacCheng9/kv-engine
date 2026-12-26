@@ -2,6 +2,7 @@
 #include "test_utils.hpp"
 #include "wal.hpp"
 #include <array>
+#include <fcntl.h>
 #include <filesystem>
 #include <fstream>
 #include <gtest/gtest.h>
@@ -280,6 +281,41 @@ TEST(WALTest, ClearTruncatesFile) {
   EXPECT_GT(std::filesystem::file_size(path), 0);
   wal.clear();
   EXPECT_EQ(std::filesystem::file_size(path), 0);
+}
+
+TEST(WALTest, WritesAfterClearSurviveReopen) {
+  const test::TempDir dir;
+  const std::string path = dir.file("wal_write_after_clear");
+  {
+    WAL wal(path);
+    wal.log_put("key1", "value1");
+    wal.clear();
+    wal.log_put("key2", "value2");
+  }
+
+  Memtable memtable;
+  WAL wal(path);
+  wal.replay(memtable);
+
+  EXPECT_EQ(memtable.size(), 1U);
+  EXPECT_EQ(memtable.get("key2"), "value2");
+}
+
+TEST(WALTest, ClearThrowsWhenTruncateFails) {
+  const test::TempDir dir;
+  const std::string path = dir.file("wal_clear_failure");
+  WAL wal(path);
+  wal.log_put("key1", "value1");
+  const std::string before = read_file(path);
+
+  // A read-only descriptor cannot be truncated.
+  const int wal_fd = find_open_fd(path);
+  const int read_only_fd = open(path.c_str(), O_RDONLY);
+  ASSERT_NE(dup2(read_only_fd, wal_fd), -1);
+  close(read_only_fd);
+  EXPECT_THROW(wal.clear(), std::system_error);
+
+  EXPECT_EQ(read_file(path), before);
 }
 } // namespace
 } // namespace kv

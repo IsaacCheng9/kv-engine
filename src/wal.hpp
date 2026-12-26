@@ -34,6 +34,9 @@ public:
   void log_put(std::string_view key, std::string_view value);
   void log_remove(std::string_view key);
   void replay(Memtable &memtable);
+
+  // Empty the log and sync the change. Throws `std::system_error` on failure,
+  // in which case the old records may or may not still be there.
   void clear();
 
 private:
