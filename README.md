@@ -63,7 +63,8 @@ incomplete flush or compaction, and nothing guarantees recovery from power loss
   are live. A crash part-way through a merge can leave a `compact_tmp_*.dat`
   file that the next compaction appends to, which can corrupt its output, so
   delete these files before reopening
-- **No SSTable checksums** – only the WAL detects corruption
+- **No SSTable checksums** – a truncated or malformed file is rejected with an
+  error, but a corrupted key, value, or Bloom filter bit can go unnoticed
 - **SSTables are not portable** – Bloom filters persist bits derived from
   `std::hash`, which can differ between standard libraries and versions. Reading
   a file with a different one can report existing keys as missing
