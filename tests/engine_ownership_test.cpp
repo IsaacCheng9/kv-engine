@@ -12,7 +12,6 @@
 #include "test_utils.hpp"
 #include <cerrno>
 #include <csignal>
-#include <cstdint>
 #include <cstdlib>
 #include <fcntl.h>
 #include <filesystem>
@@ -40,22 +39,23 @@ namespace {
 static_assert(std::is_base_of_v<std::runtime_error, DirectoryInUseError>,
               "Callers that only catch std::runtime_error must still see it");
 
-// Map every regular file in `dir` to its size, so a test can check that a
-// rejected open left the directory exactly as it was.
-std::map<std::string, std::uintmax_t>
-snapshot_files(const std::filesystem::path &dir) {
-  std::map<std::string, std::uintmax_t> files;
-  for (const auto &entry : std::filesystem::directory_iterator(dir)) {
-    if (entry.is_regular_file()) {
-      files[entry.path().filename().string()] = entry.file_size();
-    }
-  }
-  return files;
-}
-
 std::string read_file(const std::string &path) {
   std::ifstream file(path, std::ios::binary);
   return {std::istreambuf_iterator<char>(file), {}};
+}
+
+// Map every regular file in `dir` to its contents, so a test can check that a
+// rejected open left the directory exactly as it was.
+std::map<std::string, std::string>
+snapshot_files(const std::filesystem::path &dir) {
+  std::map<std::string, std::string> files;
+  for (const auto &entry : std::filesystem::directory_iterator(dir)) {
+    if (entry.is_regular_file()) {
+      files[entry.path().filename().string()] =
+          read_file(entry.path().string());
+    }
+  }
+  return files;
 }
 
 // Replace the contents of `path` in place, keeping the same inode so that any
@@ -350,7 +350,9 @@ TEST(DirectoryLockTest, DescriptorIsClosedOnExec) {
     if (fstat(fd, &open_file) == 0 && open_file.st_dev == lock_file.st_dev &&
         open_file.st_ino == lock_file.st_ino) {
       ++matches;
-      EXPECT_TRUE(fcntl(fd, F_GETFD) & FD_CLOEXEC);
+      const int flags = fcntl(fd, F_GETFD);
+      ASSERT_NE(flags, -1);
+      EXPECT_TRUE(flags & FD_CLOEXEC);
     }
   }
   EXPECT_EQ(matches, 1);
