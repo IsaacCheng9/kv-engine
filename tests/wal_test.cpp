@@ -2,6 +2,8 @@
 #include "test_utils.hpp"
 #include "wal.hpp"
 #include <array>
+#include <cstddef>
+#include <cstdint>
 #include <fcntl.h>
 #include <filesystem>
 #include <fstream>
@@ -13,6 +15,8 @@
 #include <sys/stat.h>
 #include <system_error>
 #include <unistd.h>
+#include <utility>
+#include <zlib.h>
 
 namespace kv {
 
@@ -37,6 +41,82 @@ namespace {
     }
   }
   throw std::runtime_error("No open descriptor for " + path);
+}
+
+// Point the WAL's descriptor on `path` at a fresh one opened with `flags`.
+void reopen_wal_fd(const std::string &path, int flags) {
+  const int wal_fd = find_open_fd(path);
+  const int new_fd = open(path.c_str(), flags);
+  ASSERT_NE(new_fd, -1);
+  ASSERT_NE(dup2(new_fd, wal_fd), -1);
+  close(new_fd);
+}
+
+void append_to_file(const std::string &path, std::string_view bytes) {
+  std::ofstream file(path, std::ios::binary | std::ios::app);
+  file << bytes;
+  ASSERT_TRUE(file.flush());
+}
+
+[[nodiscard]] std::string encode_integer(uint32_t value) {
+  return {reinterpret_cast<const char *>(&value), sizeof(value)};
+}
+
+// Complete a hand-built record with a valid checksum, so that a test can show
+// it is rejected for some other reason.
+[[nodiscard]] std::string with_checksum(std::string record) {
+  const auto checksum = crc32(0, reinterpret_cast<const Bytef *>(record.data()),
+                              static_cast<uInt>(record.size()));
+  return record + encode_integer(static_cast<uint32_t>(checksum));
+}
+
+[[nodiscard]] std::string encode_put(std::string_view key,
+                                     std::string_view value) {
+  std::string record = "\x01";
+  record += encode_integer(static_cast<uint32_t>(key.size()));
+  record += key;
+  record += encode_integer(static_cast<uint32_t>(value.size()));
+  record += value;
+  return with_checksum(std::move(record));
+}
+
+[[nodiscard]] std::string encode_remove(std::string_view key) {
+  std::string record = "\x02";
+  record += encode_integer(static_cast<uint32_t>(key.size()));
+  record += key;
+  return with_checksum(std::move(record));
+}
+
+// Replay a log holding one good record followed by `corrupt_tail`. Check that
+// replay cuts the file back to the good record, and that a record appended
+// after the repair survives another reopen.
+void expect_tail_repaired(std::string_view corrupt_tail) {
+  const test::TempDir dir;
+  const std::string path = dir.file("wal_corrupt_tail");
+  std::uintmax_t good_size = 0;
+  {
+    WAL wal(path);
+    wal.log_put("good", "value");
+    good_size = std::filesystem::file_size(path);
+  }
+  append_to_file(path, corrupt_tail);
+
+  {
+    Memtable memtable;
+    WAL wal(path);
+    ASSERT_NO_THROW(wal.replay(memtable));
+    EXPECT_EQ(std::filesystem::file_size(path), good_size);
+    EXPECT_EQ(memtable.size(), 1U);
+    EXPECT_EQ(memtable.get("good"), "value");
+    wal.log_put("later", "value");
+  }
+
+  Memtable memtable;
+  WAL wal(path);
+  wal.replay(memtable);
+  EXPECT_EQ(memtable.size(), 2U);
+  EXPECT_EQ(memtable.get("good"), "value");
+  EXPECT_EQ(memtable.get("later"), "value");
 }
 
 // Two puts and a remove as they are laid out on disk: opcode, key length, key,
@@ -273,6 +353,170 @@ TEST(WALTest, ReplayWithCorruptedRecord) {
   EXPECT_EQ(value2.value(), "value2");
 }
 
+TEST(WALTest, ReplayRepairsPartialPut) {
+  // Cut the record at every length, which covers the operation type, both
+  // length prefixes, the key, the value, and the checksum.
+  const std::string record = encode_put("key", "value");
+  for (std::size_t size = 1; size < record.size(); ++size) {
+    SCOPED_TRACE(size);
+    expect_tail_repaired(std::string_view(record).substr(0, size));
+  }
+}
+
+TEST(WALTest, ReplayRepairsPartialRemove) {
+  const std::string record = encode_remove("key");
+  for (std::size_t size = 1; size < record.size(); ++size) {
+    SCOPED_TRACE(size);
+    expect_tail_repaired(std::string_view(record).substr(0, size));
+  }
+}
+
+TEST(WALTest, ReplayRepairsUnknownOperationType) {
+  for (const char op_type : {'\x00', '\x03', '\xff'}) {
+    SCOPED_TRACE(static_cast<int>(op_type));
+    std::string record(1, op_type);
+    record += encode_integer(3);
+    record += "key";
+    expect_tail_repaired(with_checksum(std::move(record)));
+  }
+}
+
+TEST(WALTest, ReplayRepairsZeroFilledTail) {
+  // A crash can extend the file without writing the data, leaving zeros.
+  expect_tail_repaired(std::string(4096, '\0'));
+}
+
+TEST(WALTest, ReplayRepairsChecksumMismatch) {
+  // Flip one bit in the last byte of the key, the value, and the checksum.
+  const std::string put = encode_put("key", "value");
+  const std::string remove = encode_remove("key");
+  for (const std::size_t position :
+       {std::size_t{7}, std::size_t{16}, put.size() - 1}) {
+    SCOPED_TRACE(position);
+    std::string record = put;
+    record[position] ^= 0x01;
+    expect_tail_repaired(record);
+  }
+  for (const std::size_t position : {std::size_t{7}, remove.size() - 1}) {
+    SCOPED_TRACE(position);
+    std::string record = remove;
+    record[position] ^= 0x01;
+    expect_tail_repaired(record);
+  }
+}
+
+TEST(WALTest, ReplayDiscardsIntactRecordsBehindCorruption) {
+  std::string tail = encode_put("bad", "value");
+  tail.back() ^= 0x01;
+  tail += encode_put("behind", "value");
+  expect_tail_repaired(tail);
+}
+
+TEST(WALTest, ReplayRepairsHugeKeyLength) {
+  for (const std::string op_type : {"\x01", "\x02"}) {
+    for (const uint32_t length :
+         {UINT32_MAX, static_cast<uint32_t>(WAL::max_key_size + 1),
+          static_cast<uint32_t>(WAL::max_key_size)}) {
+      SCOPED_TRACE(length);
+      expect_tail_repaired(op_type + encode_integer(length) + "key");
+    }
+  }
+}
+
+TEST(WALTest, ReplayRepairsHugeValueLength) {
+  for (const uint32_t length :
+       {UINT32_MAX, static_cast<uint32_t>(WAL::max_value_size + 1),
+        static_cast<uint32_t>(WAL::max_value_size)}) {
+    SCOPED_TRACE(length);
+    expect_tail_repaired("\x01" + encode_integer(3) + "key" +
+                         encode_integer(length) + "value");
+  }
+}
+
+TEST(WALTest, ReplayRejectsCompleteRecordsOverTheLimits) {
+  // Every byte is present and the checksums match, so only the limits can
+  // reject these records.
+  const std::string big_key(WAL::max_key_size + 1, 'k');
+  const std::string big_value(WAL::max_value_size + 1, 'v');
+  expect_tail_repaired(encode_put(big_key, "value"));
+  expect_tail_repaired(encode_put("key", big_value));
+  expect_tail_repaired(encode_remove(big_key));
+}
+
+TEST(WALTest, ReplayRepairsLogWithNoGoodRecords) {
+  const test::TempDir dir;
+  const std::string path = dir.file("wal_all_corrupt");
+  append_to_file(path, "corrupt");
+
+  Memtable memtable;
+  WAL wal(path);
+  wal.replay(memtable);
+
+  EXPECT_EQ(memtable.size(), 0U);
+  EXPECT_EQ(std::filesystem::file_size(path), 0U);
+}
+
+TEST(WALTest, ReplayDoesNotTruncateCleanLog) {
+  const test::TempDir dir;
+  const std::string path = dir.file("wal_clean");
+  WAL wal(path);
+  wal.log_put("key1", "value1");
+  const std::string before = read_file(path);
+
+  // Truncating a read-only descriptor fails, so replay would throw if it
+  // tried to.
+  reopen_wal_fd(path, O_RDONLY);
+  Memtable memtable;
+  EXPECT_NO_THROW(wal.replay(memtable));
+
+  EXPECT_EQ(memtable.get("key1"), "value1");
+  EXPECT_EQ(read_file(path), before);
+}
+
+TEST(WALTest, ReplayThrowsWhenRepairFails) {
+  const test::TempDir dir;
+  const std::string path = dir.file("wal_repair_failure");
+  WAL wal(path);
+  wal.log_put("key1", "value1");
+  append_to_file(path, "corrupt");
+  const std::string before = read_file(path);
+
+  reopen_wal_fd(path, O_RDONLY);
+  Memtable memtable;
+  EXPECT_THROW(wal.replay(memtable), std::system_error);
+
+  EXPECT_EQ(read_file(path), before);
+}
+
+TEST(WALTest, ReplayDoesNotTreatReadErrorAsCorruption) {
+  const test::TempDir dir;
+  const std::string path = dir.file("wal_read_failure");
+  WAL wal(path);
+  wal.log_put("key1", "value1");
+  const std::string before = read_file(path);
+
+  // A write-only descriptor could be truncated, but not read.
+  reopen_wal_fd(path, O_WRONLY | O_APPEND);
+  Memtable memtable;
+  EXPECT_THROW(wal.replay(memtable), std::system_error);
+
+  EXPECT_EQ(read_file(path), before);
+}
+
+TEST(WALTest, ReplayThrowsWhenFileSizeIsUnavailable) {
+  const test::TempDir dir;
+  const std::string path = dir.file("wal_stat_failure");
+  WAL wal(path);
+  wal.log_put("key1", "value1");
+  const std::string before = read_file(path);
+
+  ASSERT_EQ(close(find_open_fd(path)), 0);
+  Memtable memtable;
+  EXPECT_THROW(wal.replay(memtable), std::system_error);
+
+  EXPECT_EQ(read_file(path), before);
+}
+
 TEST(WALTest, ClearTruncatesFile) {
   const test::TempDir dir;
   const std::string path = dir.file("wal_clear");
@@ -309,10 +553,7 @@ TEST(WALTest, ClearThrowsWhenTruncateFails) {
   const std::string before = read_file(path);
 
   // A read-only descriptor cannot be truncated.
-  const int wal_fd = find_open_fd(path);
-  const int read_only_fd = open(path.c_str(), O_RDONLY);
-  ASSERT_NE(dup2(read_only_fd, wal_fd), -1);
-  close(read_only_fd);
+  reopen_wal_fd(path, O_RDONLY);
   EXPECT_THROW(wal.clear(), std::system_error);
 
   EXPECT_EQ(read_file(path), before);

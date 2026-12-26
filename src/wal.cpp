@@ -4,15 +4,20 @@
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <expected>
 #include <fcntl.h>
 #include <format>
+#include <optional>
 #include <print>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <sys/stat.h>
 #include <sys/types.h>
 #include <system_error>
 #include <unistd.h>
+#include <utility>
 #include <zlib.h>
 
 namespace {
@@ -86,6 +91,86 @@ void append_record(int fd, std::string &record) {
   kv::write_all(fd, record.data(), record.size());
   sync_file(fd);
 }
+
+struct Record {
+  std::string key;
+  std::optional<std::string> value; // Empty for a remove.
+  uint64_t end_offset;
+};
+
+// Decode the record at `offset` in a log of `file_size` bytes. Return why the
+// bytes there are not a valid record if they are corrupt, and throw if they
+// cannot be read at all.
+std::expected<Record, std::string_view> read_record(int fd, uint64_t offset,
+                                                    uint64_t file_size) {
+  uint32_t checksum = 0;
+
+  // Read `size` bytes and add them to the checksum. Return false if the file
+  // ends first. Comparing `size` with the bytes left, rather than adding it to
+  // the offset, cannot overflow.
+  const auto read_bytes = [&](void *data, std::size_t size) {
+    if (size > file_size - offset) {
+      return false;
+    }
+    kv::pread_exact(fd, data, size, static_cast<off_t>(offset));
+    checksum = update_crc(checksum, data, size);
+    offset += size;
+    return true;
+  };
+
+  // Read a length prefix and the bytes it covers. The length is untrusted, so
+  // allocate only once it is within the limit and the file is long enough.
+  const auto read_field = [&](std::size_t max_size)
+      -> std::expected<std::string, std::string_view> {
+    uint32_t length = 0;
+    if (!read_bytes(&length, sizeof(length))) {
+      return std::unexpected("partial record");
+    }
+    if (length > max_size) {
+      return std::unexpected("length out of bounds");
+    }
+    if (length > file_size - offset) {
+      return std::unexpected("partial record");
+    }
+    std::string field(length, '\0');
+    read_bytes(field.data(), field.size());
+    return field;
+  };
+
+  uint8_t op_type = 0;
+  if (!read_bytes(&op_type, sizeof(op_type))) {
+    return std::unexpected("partial record");
+  }
+  if (op_type != put_op && op_type != remove_op) {
+    return std::unexpected("unknown operation type");
+  }
+
+  auto key = read_field(kv::WAL::max_key_size);
+  if (!key) {
+    return std::unexpected(key.error());
+  }
+
+  // Only put operations include a value.
+  std::optional<std::string> value;
+  if (op_type == put_op) {
+    auto field = read_field(kv::WAL::max_value_size);
+    if (!field) {
+      return std::unexpected(field.error());
+    }
+    value = std::move(*field);
+  }
+
+  // Keep the computed checksum, since reading the stored one updates it.
+  const uint32_t computed_checksum = checksum;
+  uint32_t stored_checksum = 0;
+  if (!read_bytes(&stored_checksum, sizeof(stored_checksum))) {
+    return std::unexpected("partial record");
+  }
+  if (computed_checksum != stored_checksum) {
+    return std::unexpected("checksum mismatch");
+  }
+  return Record{std::move(*key), std::move(value), offset};
+}
 } // namespace
 
 namespace kv {
@@ -125,78 +210,37 @@ void WAL::log_remove(std::string_view key) {
 }
 
 void WAL::replay(Memtable &memtable) {
-  lseek(fd_, 0, SEEK_SET);
+  struct stat file_info {};
+  if (fstat(fd_, &file_info) == -1) {
+    throw_errno("WAL fstat failed");
+  }
+  const auto file_size = static_cast<uint64_t>(file_info.st_size);
 
-  while (true) {
-    // Compute the checksum so we can compare it to the stored checksum at the
-    // end of the record. This allows us to detect if a record is truncated due
-    // to a crash during write.
-    uint32_t checksum = 0;
-
-    uint8_t op_type;
-    if (read_all(fd_, &op_type, sizeof(op_type)) < sizeof(op_type)) {
-      break;
+  // Apply records from the start, moving `last_good_offset` past each one that
+  // decodes cleanly:
+  //   [good record][good record][corrupt suffix ...]
+  //                             ^ last_good_offset
+  // At the first corrupt record, cut the file back to `last_good_offset`.
+  // Record boundaries come from the length prefixes, so nothing behind a
+  // corrupt record can be located reliably. Leaving the suffix in place would
+  // put later appends behind it, where the next replay could not reach them.
+  uint64_t last_good_offset = 0;
+  while (last_good_offset < file_size) {
+    const auto record = read_record(fd_, last_good_offset, file_size);
+    if (!record) {
+      std::println(
+          stderr, "WAL replay: {} at offset {}, discarding the last {} bytes.",
+          record.error(), last_good_offset, file_size - last_good_offset);
+      truncate_log(fd_, static_cast<off_t>(last_good_offset));
+      return;
     }
-    checksum = update_crc(checksum, &op_type, sizeof(op_type));
 
-    uint32_t key_length;
-    if (read_all(fd_, &key_length, sizeof(key_length)) < sizeof(key_length)) {
-      break;
-    }
-    checksum = update_crc(checksum, &key_length, sizeof(key_length));
-
-    std::string key(key_length, '\0');
-    if (read_all(fd_, key.data(), key.size()) < key.size()) {
-      break;
-    }
-    checksum = update_crc(checksum, key.data(), key.size());
-
-    // Only put operations include a value.
-    if (op_type == put_op) {
-      uint32_t value_length;
-      if (read_all(fd_, &value_length, sizeof(value_length)) <
-          sizeof(value_length)) {
-        break;
-      }
-      checksum = update_crc(checksum, &value_length, sizeof(value_length));
-
-      std::string value(value_length, '\0');
-      if (read_all(fd_, value.data(), value.size()) < value.size()) {
-        break;
-      }
-      checksum = update_crc(checksum, value.data(), value.size());
-
-      // Read and verify checksum.
-      uint32_t stored_checksum;
-      if (read_all(fd_, &stored_checksum, sizeof(stored_checksum)) <
-          sizeof(stored_checksum)) {
-        break;
-      }
-      if (checksum != stored_checksum) {
-        std::println(
-            stderr, "WAL replay: checksum mismatch, stopping at corrupt node.");
-        break;
-      }
-
-      memtable.put(std::move(key), std::move(value));
-    } else if (op_type == remove_op) {
-      // Read and verify checksum.
-      uint32_t stored_checksum;
-      if (read_all(fd_, &stored_checksum, sizeof(stored_checksum)) <
-          sizeof(stored_checksum)) {
-        break;
-      }
-      if (checksum != stored_checksum) {
-        std::println(
-            stderr, "WAL replay: checksum mismatch, stopping at corrupt node.");
-        break;
-      }
-
-      memtable.remove(std::move(key));
+    if (record->value) {
+      memtable.put(record->key, *record->value);
     } else {
-      throw std::runtime_error(
-          std::format("Unknown operation type in WAL: {}", op_type));
+      memtable.remove(record->key);
     }
+    last_good_offset = record->end_offset;
   }
 }
 

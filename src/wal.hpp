@@ -33,6 +33,18 @@ public:
   // record.
   void log_put(std::string_view key, std::string_view value);
   void log_remove(std::string_view key);
+
+  // Apply every intact record to `memtable`, in the order it was logged.
+  //
+  // Stop at the first corrupt record - one that is partial, has an unknown
+  // operation type, has a length over the limits, or fails its checksum - and
+  // truncate the file there, so that later writes can be replayed. This
+  // permanently discards everything from the corrupt record onwards. A log
+  // with no corruption is not modified.
+  //
+  // Throws `std::system_error` or `std::runtime_error` on an I/O error. A
+  // failure to read is never treated as corruption, so it does not truncate
+  // the log. `memtable` may already hold some of the records.
   void replay(Memtable &memtable);
 
   // Empty the log and sync the change. Throws `std::system_error` on failure,
