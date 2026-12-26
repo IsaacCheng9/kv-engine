@@ -11,6 +11,7 @@
 #include <optional>
 #include <shared_mutex>
 #include <string>
+#include <utility>
 
 namespace kv {
 
@@ -152,9 +153,12 @@ std::optional<std::string> Engine::get(const std::string &key) const {
   // memory).
   std::shared_lock<std::shared_mutex> lock(state_mutex_);
 
-  auto memtable_value = memtable_.get(key);
-  if (memtable_value.has_value()) {
-    return memtable_value;
+  // The memtable is newer than every SSTable, so any entry it holds settles the
+  // lookup: a live value is returned, and a tombstone returns std::nullopt to
+  // hide older values on disk. Only fall through if the key is missing.
+  auto memtable_result = memtable_.lookup(key);
+  if (memtable_result.has_value()) {
+    return std::move(*memtable_result);
   }
 
   for (std::size_t level = 0; level < level_files_.size(); ++level) {
