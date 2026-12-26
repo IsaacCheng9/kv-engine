@@ -8,16 +8,26 @@
 #include <sys/fcntl.h>
 #include <sys/types.h>
 #include <unistd.h>
+#include <utility>
+#include <vector>
 
 namespace kv {
 
-SSTableReader::SSTableReader(const std::string &path) {
-  fd_ = open(path.c_str(), O_RDONLY, 0644);
+namespace {
+
+int open_for_reading(const std::string &path) {
+  const int fd = open(path.c_str(), O_RDONLY, 0644);
   // May fail due to invalid path, no permissions, etc.
-  if (fd_ == -1) {
+  if (fd == -1) {
     throw std::runtime_error("Failed to open file: " + path);
   }
+  return fd;
+}
 
+} // namespace
+
+SSTableReader::SSTableReader(const std::string &path)
+    : SSTableReader(open_for_reading(path)) {
   // Footer is 24 bytes: 8 bytes for index offset, 8 bytes for Bloom filter
   // offset, and 8 bytes for Bloom filter size.
   auto file_size = lseek(fd_, 0, SEEK_END);

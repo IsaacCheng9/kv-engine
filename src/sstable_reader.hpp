@@ -7,7 +7,9 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
+
 namespace kv {
 
 class SSTableReader {
@@ -35,6 +37,11 @@ public:
   [[nodiscard]] const std::string &max_key() const;
 
 private:
+  // Take ownership of an open file descriptor. The public constructor delegates
+  // here so that the object counts as constructed before any loading starts,
+  // which makes the destructor close the descriptor if loading throws.
+  explicit SSTableReader(int fd) : fd_(fd) {}
+
   int fd_;
   std::vector<std::pair<std::string, uint64_t>> index_;
   uint64_t data_end_; // Offset where the index block starts.
