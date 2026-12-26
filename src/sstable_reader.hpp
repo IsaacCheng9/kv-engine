@@ -29,10 +29,13 @@ public:
   // Returns std::nullopt if the key isn't in the file,
   // std::optional{std::nullopt} if the key is in the file but it's a tombstone,
   // or std::optional{std::optional{"value"}} if the key is in the file and it's
-  // a live value.
+  // a live value. Throws std::runtime_error if the entry is corrupt.
   [[nodiscard]] std::optional<std::optional<std::string>>
   get(std::string_view key);
   void seek_to_first();
+  // Reads the next entry in file order, returning false once there are none
+  // left. Throws std::runtime_error if the entry is corrupt, without advancing
+  // past it.
   [[nodiscard]] bool next_entry(std::string &out_key,
                                 std::optional<std::string> &out_value);
   [[nodiscard]] const std::string &min_key() const;

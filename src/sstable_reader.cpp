@@ -152,24 +152,22 @@ SSTableReader::get(std::string_view key) {
     return std::nullopt;
   }
 
-  std::size_t cursor = iterator->second;
+  uint64_t cursor = iterator->second;
 
   // Skip the key (4-byte length field + key bytes).
-  uint32_t key_length;
-  pread_exact(fd_, &key_length, sizeof(key_length), cursor);
-  cursor += sizeof(key_length) + key_length;
+  const auto key_length = read_integer<uint32_t>(fd_, cursor, data_end_);
+  check_bounds(cursor, key_length, data_end_);
+  cursor += key_length;
 
-  uint32_t value_length;
-  pread_exact(fd_, &value_length, sizeof(value_length), cursor);
-  cursor += sizeof(value_length);
+  const auto value_length = read_integer<uint32_t>(fd_, cursor, data_end_);
   // Key was deleted, so a tombstone marker is written instead of the value.
   if (value_length == UINT32_MAX) {
     return std::optional<std::string>{std::nullopt};
   }
-  std::string value(value_length, '\0');
-  pread_exact(fd_, value.data(), value_length, cursor);
+  std::string value;
+  read_string(fd_, value, value_length, cursor, data_end_);
 
-  return std::optional<std::string>{value};
+  return std::optional<std::string>{std::move(value)};
 }
 
 void SSTableReader::seek_to_first() { read_position_ = 0; }
@@ -180,27 +178,23 @@ bool SSTableReader::next_entry(std::string &out_key,
     return false;
   }
 
-  uint32_t key_length;
-  pread_exact(fd_, &key_length, sizeof(key_length), read_position_);
-  read_position_ += sizeof(key_length);
+  // Only move read_position_ once the whole entry has been read. Otherwise, a
+  // call after a failed one would start in the middle of the corrupt entry.
+  uint64_t cursor = read_position_;
+  const auto key_length = read_integer<uint32_t>(fd_, cursor, data_end_);
+  read_string(fd_, out_key, key_length, cursor, data_end_);
 
-  out_key.resize(key_length);
-  pread_exact(fd_, out_key.data(), key_length, read_position_);
-  read_position_ += key_length;
-
-  uint32_t value_length;
-  pread_exact(fd_, &value_length, sizeof(value_length), read_position_);
-  read_position_ += sizeof(value_length);
+  const auto value_length = read_integer<uint32_t>(fd_, cursor, data_end_);
   // Key was deleted, so a tombstone marker exists instead of the value.
   if (value_length == UINT32_MAX) {
     out_value = std::nullopt;
   } else {
-    std::string value(value_length, '\0');
-    pread_exact(fd_, value.data(), value_length, read_position_);
-    read_position_ += value_length;
+    std::string value;
+    read_string(fd_, value, value_length, cursor, data_end_);
     out_value = std::move(value);
   }
 
+  read_position_ = cursor;
   return true;
 }
 

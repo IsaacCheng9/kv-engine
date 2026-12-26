@@ -367,5 +367,126 @@ TEST(SSTableReaderTest, RejectsDataOffsetOutsideDataBlock) {
   }
 }
 
+// Each case overwrites one length field of the only entry in an SSTable, which
+// is a 4-byte length, "key1", a 4-byte length, and "value1".
+struct CorruptEntryCase {
+  std::size_t field_offset;
+  uint32_t length;
+};
+constexpr std::size_t value_length_offset = 8;
+constexpr CorruptEntryCase corrupt_entry_cases[] = {
+    // The key ends too close to the end of the block for a value length.
+    {0, 11},
+    // The key ends one byte past the end of the block, or far past it.
+    {0, 15},
+    {0, UINT32_MAX},
+    // The value ends one byte past the end of the block, or far past it with
+    // the largest length that isn't the tombstone marker.
+    {value_length_offset, 7},
+    {value_length_offset, UINT32_MAX - 1},
+};
+
+// Write an SSTable holding "key1" -> "value1" with one length overwritten.
+void write_corrupt_entry(const std::string &path,
+                         const CorruptEntryCase &corrupt_case) {
+  {
+    SSTableWriter writer(path);
+    writer.add_entry("key1", "value1");
+    writer.finalise();
+  }
+  std::string bytes = read_file(path);
+  overwrite_integer(bytes, corrupt_case.field_offset, corrupt_case.length);
+  write_file(path, bytes);
+}
+
+TEST(SSTableReaderTest, GetRejectsLengthsPastDataBlock) {
+  for (const auto &corrupt_case : corrupt_entry_cases) {
+    SCOPED_TRACE(testing::Message() << "field " << corrupt_case.field_offset
+                                    << " length " << corrupt_case.length);
+    const test::TempDir dir;
+    const std::string path = dir.file("corrupt");
+    write_corrupt_entry(path, corrupt_case);
+    SSTableReader reader(path);
+    EXPECT_PRED_FORMAT2(
+        testing::IsSubstring, out_of_bounds,
+        runtime_error_message([&] { (void)reader.get("key1"); }));
+  }
+}
+
+TEST(SSTableReaderTest, GetRejectsKeyLengthFieldPastDataBlock) {
+  const test::TempDir dir;
+  const std::string path = dir.file("corrupt");
+  std::string bytes = valid_sstable_bytes(dir);
+  const Layout layout(bytes);
+  // Point the first index entry at the last byte of the data block, which is a
+  // valid offset but leaves no room for a key length.
+  overwrite_integer<uint64_t>(bytes, layout.index + 8, layout.index - 1);
+  write_file(path, bytes);
+  SSTableReader reader(path);
+  EXPECT_PRED_FORMAT2(testing::IsSubstring, out_of_bounds,
+                      runtime_error_message([&] { (void)reader.get("key1"); }));
+}
+
+TEST(SSTableReaderTest, NextEntryRejectsLengthsPastDataBlock) {
+  for (const auto &corrupt_case : corrupt_entry_cases) {
+    SCOPED_TRACE(testing::Message() << "field " << corrupt_case.field_offset
+                                    << " length " << corrupt_case.length);
+    const test::TempDir dir;
+    const std::string path = dir.file("corrupt");
+    write_corrupt_entry(path, corrupt_case);
+    SSTableReader reader(path);
+    std::string key;
+    std::optional<std::string> value;
+    const auto read_next = [&] { (void)reader.next_entry(key, value); };
+    EXPECT_PRED_FORMAT2(testing::IsSubstring, out_of_bounds,
+                        runtime_error_message(read_next));
+    // Calling again must report the same entry rather than resume inside it.
+    EXPECT_PRED_FORMAT2(testing::IsSubstring, out_of_bounds,
+                        runtime_error_message(read_next));
+  }
+}
+
+TEST(SSTableReaderTest, NextEntryRejectsKeyLengthFieldPastDataBlock) {
+  const test::TempDir dir;
+  const std::string path = dir.file("corrupt");
+  // Shorten the value by one byte, which leaves a single byte in the data block
+  // where the next entry's key length should be.
+  write_corrupt_entry(path, {value_length_offset, 5});
+  SSTableReader reader(path);
+  std::string key;
+  std::optional<std::string> value;
+  ASSERT_TRUE(reader.next_entry(key, value));
+  EXPECT_EQ(value, "value");
+  EXPECT_PRED_FORMAT2(
+      testing::IsSubstring, out_of_bounds,
+      runtime_error_message([&] { (void)reader.next_entry(key, value); }));
+}
+
+TEST(SSTableReaderTest, NextEntryReturnsEntriesInOrder) {
+  const test::TempDir dir;
+  const std::string path = dir.file("entries");
+  {
+    SSTableWriter writer(path);
+    writer.add_entry("", "empty key");
+    writer.add_entry("key1", "");
+    writer.add_entry("key2", std::nullopt);
+    writer.finalise();
+  }
+
+  SSTableReader reader(path);
+  std::string key;
+  std::optional<std::string> value;
+  ASSERT_TRUE(reader.next_entry(key, value));
+  EXPECT_EQ(key, "");
+  EXPECT_EQ(value, "empty key");
+  ASSERT_TRUE(reader.next_entry(key, value));
+  EXPECT_EQ(key, "key1");
+  EXPECT_EQ(value, "");
+  ASSERT_TRUE(reader.next_entry(key, value));
+  EXPECT_EQ(key, "key2");
+  EXPECT_EQ(value, std::nullopt);
+  EXPECT_FALSE(reader.next_entry(key, value));
+}
+
 } // namespace
 } // namespace kv
