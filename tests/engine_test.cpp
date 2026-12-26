@@ -225,17 +225,17 @@ TEST(EngineTest, CompactionWithOnlyTombstonesPublishesL1File) {
     EXPECT_EQ(reopened_engine.get("key1"), std::nullopt);
   }
 }
+
 // The tests below pin the memtable flush threshold at 10 bytes. Memtable size
 // is key bytes plus value bytes, so put("key1", "value1") reaches exactly 10
 // bytes and flushes to an SSTable, while a later remove("key1") adds only the
 // 4-byte key and its tombstone stays in the memtable above the flushed value.
 constexpr std::size_t flush_on_ten_bytes = 10;
 
-// DISABLED until memtable lookups distinguish a tombstone from a missing key.
-// Today Memtable::get() returns std::nullopt for both, so Engine::get() falls
-// through to the older SSTable and returns the deleted value. Remove the
-// DISABLED_ prefix in the commit that fixes it.
-TEST(EngineTest, DISABLED_MemtableTombstoneShadowsOlderSSTableValue) {
+// A tombstone in the memtable is newer than anything on disk, so Engine::get()
+// must stop there. Falling through to the SSTables, as it does for a key the
+// memtable has never seen, would return the deleted value.
+TEST(EngineTest, MemtableTombstoneShadowsOlderSSTableValue) {
   const test::TempDir dir;
   const std::string temp_dir = dir.path().string();
 
@@ -250,9 +250,8 @@ TEST(EngineTest, DISABLED_MemtableTombstoneShadowsOlderSSTableValue) {
   EXPECT_EQ(engine.get("key1"), std::nullopt);
 }
 
-// DISABLED for the same reason as MemtableTombstoneShadowsOlderSSTableValue.
 // The tombstone must hide values at every older level, not just level 0.
-TEST(EngineTest, DISABLED_MemtableTombstoneShadowsCompactedLevelOneValue) {
+TEST(EngineTest, MemtableTombstoneShadowsCompactedLevelOneValue) {
   const test::TempDir dir;
   const std::string temp_dir = dir.path().string();
 
@@ -268,8 +267,8 @@ TEST(EngineTest, DISABLED_MemtableTombstoneShadowsCompactedLevelOneValue) {
   EXPECT_EQ(engine.get("key1"), "value1");
 }
 
-// Passes today; guards the fix against treating any memtable entry for a
-// previously deleted key as a tombstone.
+// A later put replaces the tombstone, so the read must return the new value
+// rather than treating the key as still deleted.
 TEST(EngineTest, PutAfterMemtableTombstoneReturnsNewValue) {
   const test::TempDir dir;
   const std::string temp_dir = dir.path().string();

@@ -173,12 +173,9 @@ TEST(EngineIntegrationTest, TombstoneInNewerSSTableShadowsLiveValueInOlder) {
   }
 }
 
-// DISABLED until memtable lookups distinguish a tombstone from a missing key -
-// see EngineTest.DISABLED_MemtableTombstoneShadowsOlderSSTableValue. On reopen,
-// WAL replay rebuilds the tombstone in the memtable above the flushed value,
-// so the same fall-through returns the deleted value after a restart.
-TEST(EngineIntegrationTest,
-     DISABLED_ReplayedTombstoneShadowsOlderSSTableValue) {
+// On reopen, WAL replay rebuilds the tombstone in the memtable above the
+// flushed value, so a deleted key must stay deleted across a restart.
+TEST(EngineIntegrationTest, ReplayedTombstoneShadowsOlderSSTableValue) {
   const test::TempDir dir;
   const std::string temp_dir = dir.path().string();
   // 10 bytes: put("key1", "value1") flushes, and remove("key1") stays in the
