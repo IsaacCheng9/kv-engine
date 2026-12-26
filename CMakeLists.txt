@@ -67,6 +67,7 @@ target_compile_options(kv_proto PRIVATE -w)
 # Library
 add_library(kv_engine
     src/compaction.cpp
+    src/directory_lock.cpp
     src/engine.cpp
     src/io_utils.cpp
     src/memtable.cpp
@@ -111,6 +112,7 @@ set(KV_TEST_SOURCES
     tests/compaction_test.cpp
     tests/engine_concurrency_test.cpp
     tests/engine_integration_test.cpp
+    tests/engine_ownership_test.cpp
     tests/engine_scan_test.cpp
     tests/engine_test.cpp
     tests/io_utils_test.cpp

@@ -2,6 +2,7 @@
 #ifndef KV_ENGINE_ENGINE_HPP
 #define KV_ENGINE_ENGINE_HPP
 
+#include "directory_lock.hpp"
 #include "memtable.hpp"
 #include "scan_iterator.hpp"
 #include "sstable_reader.hpp"
@@ -35,6 +36,11 @@ public:
 private:
   void flush_if_full();
   std::string data_dir_;
+  // Declare before every member that touches the directory. Members are
+  // constructed in declaration order and destroyed in reverse, so the lock is
+  // taken before the WAL is opened and held until the WAL and SSTable readers
+  // have closed.
+  DirectoryLock directory_lock_;
   Memtable memtable_;
   WAL wal_;
   // Store the minimum and maximum key for each SSTable so get() can skip files
