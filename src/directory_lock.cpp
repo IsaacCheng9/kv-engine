@@ -30,8 +30,10 @@ int open_lock_file(const std::string &path) {
 }
 
 // Return the PID on the first line of the lock file, or nullopt if there isn't
-// a valid one. Never throws on a failed read, because the PID only improves an
-// error message and must not replace the contention error with another one.
+// a valid one. The PID may be stale, since a previous owner's entry remains
+// until the current owner replaces it, or for good if that fails. Never throws
+// on a failed read, because the PID only improves an error message and must not
+// replace the contention error with another one.
 std::optional<pid_t> read_owner_pid(int fd) {
   std::array<char, 32> buffer;
   const ssize_t size = ::read(fd, buffer.data(), buffer.size());
@@ -54,9 +56,7 @@ std::optional<pid_t> read_owner_pid(int fd) {
 // of the lock from opening its data.
 void record_owner_pid(int fd) noexcept {
   try {
-    // Truncate first so that no tail of a longer stale entry survives. A
-    // rejected opener reading in between sees an empty file and reports an
-    // unknown PID.
+    // Truncate first so that no tail of a longer stale entry survives.
     if (::ftruncate(fd, 0) == -1) {
       return;
     }
