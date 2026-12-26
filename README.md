@@ -150,7 +150,8 @@ cd build && ctest --output-on-failure
 
 The default `-DSANITISE=ON` build enables **AddressSanitizer** (catches
 use-after-free, buffer overflows, leaks) and **UndefinedBehaviorSanitizer**
-(catches signed overflow, null dereferences, etc.).
+(catches signed overflow, null dereferences, etc.). Any finding from either
+aborts the process, so the test fails.
 
 ### ThreadSanitizer
 
@@ -168,7 +169,7 @@ cd build_tsan && ctest --output-on-failure
 
 Single-threaded tests pass green even when there are races that only appear
 under real contention – run the concurrency tests under TSan to flush those out.
-Both ASan and TSan builds run on every push in CI.
+CI runs both ASan and TSan builds on pull requests and pushes to `main`.
 
 ## gRPC Server
 
