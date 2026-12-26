@@ -1,6 +1,7 @@
 #include "wal.hpp"
 #include "io_utils.hpp"
 #include "memtable.hpp"
+#include <cstddef>
 #include <cstdint>
 #include <fcntl.h>
 #include <format>
@@ -12,7 +13,14 @@
 #include <zlib.h>
 
 namespace {
+// Fold `size` bytes into a running CRC32. zlib treats a null pointer as a
+// request for the initial CRC value, discarding the bytes hashed so far, and
+// an empty `std::string_view` may hold one. Skip empty input so it leaves the
+// checksum unchanged.
 uint32_t update_crc(uint32_t crc, const void *data, std::size_t size) {
+  if (size == 0) {
+    return crc;
+  }
   return crc32(crc, static_cast<const Bytef *>(data), size);
 }
 } // namespace

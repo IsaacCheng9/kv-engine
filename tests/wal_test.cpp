@@ -4,6 +4,8 @@
 #include <filesystem>
 #include <gtest/gtest.h>
 #include <stdexcept>
+#include <string>
+#include <string_view>
 #include <unistd.h>
 
 namespace kv {
@@ -83,6 +85,33 @@ TEST(WALTest, ReplayOnEmptyFile) {
   }
 
   EXPECT_TRUE(memtable.get("anykey").has_value() == false);
+}
+
+TEST(WALTest, NullStringViewsRoundTrip) {
+  // A default-constructed view has a null data pointer, unlike "". Each one is
+  // followed by another record, because a bad checksum hides every record
+  // behind it.
+  const test::TempDir dir;
+  const std::string path = dir.file("wal_null_views");
+  {
+    WAL wal(path);
+    wal.log_put("key1", std::string_view{});
+    wal.log_put(std::string_view{}, "value2");
+    wal.log_put("key3", "value3");
+    wal.log_remove(std::string_view{});
+    wal.log_put("key4", "value4");
+  }
+
+  Memtable memtable;
+  WAL wal(path);
+  wal.replay(memtable);
+
+  EXPECT_EQ(memtable.get("key1"), "");
+  EXPECT_EQ(memtable.get("key3"), "value3");
+  EXPECT_EQ(memtable.get("key4"), "value4");
+  // The remove leaves a tombstone, so the empty key counts as an entry.
+  EXPECT_FALSE(memtable.get("").has_value());
+  EXPECT_EQ(memtable.size(), 4U);
 }
 
 TEST(WALTest, ReplayWithCorruptedRecord) {
