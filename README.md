@@ -6,9 +6,9 @@ A C++23 LSM-tree key-value store with write-ahead logging and a gRPC API
 supporting point operations and server-streaming range scans.
 
 Modelled on a small subset of LevelDB and RocksDB, with the LSM-tree design from
-O'Neil et al. (1996). WAL replay recovers from process crashes, except part-way
-through a flush or compaction, and nothing guarantees recovery from power loss –
-see [Known Limitations](#known-limitations).
+O'Neil et al. (1996). WAL replay recovers from process crashes, except after an
+incomplete flush or compaction, and nothing guarantees recovery from power loss
+– see [Known Limitations](#known-limitations).
 
 ## Key Features
 
@@ -37,7 +37,8 @@ see [Known Limitations](#known-limitations).
 - **Per-SSTable Bloom filter** – probabilistic membership test consulted before
   the binary search on `get()`, short-circuiting lookups for keys that are not
   in the file. Targets a 1% false positive rate, with no false negatives as long
-  as files are read by the same standard library that wrote them
+  as files are read with the same toolchain and standard library version that
+  wrote them
 - **Key range pruning** – cached min/max keys let `get()` skip SSTables whose
   key range cannot contain the lookup key, avoiding the Bloom check and binary
   search entirely
@@ -54,16 +55,18 @@ see [Known Limitations](#known-limitations).
   On macOS, `fsync` also leaves data in the drive's cache, which only
   `F_FULLFSYNC` flushes
 - **Flushes are not atomic** – SSTables are written under their final name. A
-  crash part-way through a flush can stop the engine reopening until the partial
-  file is deleted, although the WAL still holds its data
+  crash or write error (such as a full disk) part-way through a flush leaves a
+  partial `sstable_0_*.dat` file. This can stop the engine reopening, even after
+  a clean shutdown, until the file is deleted. Deleting it is safe, as its data
+  is still in the WAL or a later SSTable
 - **Compactions are not atomic** – there is no manifest recording which files
   are live. A crash part-way through a merge can leave a `compact_tmp_*.dat`
   file that the next compaction appends to, which can corrupt its output, so
   delete these files before reopening
 - **No SSTable checksums** – only the WAL detects corruption
 - **SSTables are not portable** – Bloom filters persist bits derived from
-  `std::hash`, which differs between standard libraries. Reading a file with a
-  different one can report existing keys as missing
+  `std::hash`, which can differ between standard libraries and versions. Reading
+  a file with a different one can report existing keys as missing
 
 ### Scaling
 
@@ -104,9 +107,9 @@ These numbers are narrower than they look:
 - **Cost per SSTable** – pruning a file is not free. `get()` still formats its
   path and does a hash lookup, at roughly 80 ns per SSTable on an M5 Max. A miss
   pays this for every file, which is why it is slower than a hit
-- **Scans** – all 500 keys fit in the memtable. Reading 500 rows from a 20k-key
-  store with 11 SSTables took about 17 ms on an M5 Max, against 67 µs for the
-  in-process `scan` benchmark
+- **Scans** – all 500 keys fit in the memtable. On an M5 Max, reading 500 rows
+  from a 20k-key store with 11 SSTables took about 16 ms, against 28 µs for the
+  same rows from the memtable alone
 
 ## Architecture
 
