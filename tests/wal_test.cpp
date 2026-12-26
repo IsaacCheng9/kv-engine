@@ -2,6 +2,7 @@
 #include "test_utils.hpp"
 #include "wal.hpp"
 #include <array>
+#include <csignal>
 #include <cstddef>
 #include <cstdint>
 #include <fcntl.h>
@@ -12,6 +13,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <system_error>
 #include <unistd.h>
@@ -51,6 +53,39 @@ void reopen_wal_fd(const std::string &path, int flags) {
   ASSERT_NE(dup2(new_fd, wal_fd), -1);
   close(new_fd);
 }
+
+// Stop this process from growing any file past `size` bytes, as if the disk
+// were full, until the end of the scope. A write that crosses the limit is cut
+// short, and one that starts at it fails with `EFBIG`.
+class ScopedFileSizeLimit {
+public:
+  explicit ScopedFileSizeLimit(std::uintmax_t size) {
+    // A write at the limit also raises SIGXFSZ, which kills the process by
+    // default.
+    struct sigaction ignore {};
+    ignore.sa_handler = SIG_IGN;
+    EXPECT_EQ(sigaction(SIGXFSZ, &ignore, &old_action_), 0);
+
+    EXPECT_EQ(getrlimit(RLIMIT_FSIZE, &old_limit_), 0);
+    struct rlimit limit = old_limit_;
+    limit.rlim_cur = static_cast<rlim_t>(size);
+    EXPECT_EQ(setrlimit(RLIMIT_FSIZE, &limit), 0);
+  }
+
+  ~ScopedFileSizeLimit() {
+    EXPECT_EQ(setrlimit(RLIMIT_FSIZE, &old_limit_), 0);
+    EXPECT_EQ(sigaction(SIGXFSZ, &old_action_, nullptr), 0);
+  }
+
+  ScopedFileSizeLimit(const ScopedFileSizeLimit &) = delete;
+  ScopedFileSizeLimit &operator=(const ScopedFileSizeLimit &) = delete;
+  ScopedFileSizeLimit(ScopedFileSizeLimit &&) = delete;
+  ScopedFileSizeLimit &operator=(ScopedFileSizeLimit &&) = delete;
+
+private:
+  struct rlimit old_limit_ {};
+  struct sigaction old_action_ {};
+};
 
 void append_to_file(const std::string &path, std::string_view bytes) {
   std::ofstream file(path, std::ios::binary | std::ios::app);
@@ -241,18 +276,103 @@ TEST(WALTest, ReplayReadsGoldenBytes) {
 }
 
 TEST(WALTest, WritesThrowWhenSyncFails) {
-  const test::TempDir dir;
-  const std::string path = dir.file("wal_sync_failure");
-  WAL wal(path);
+  // Use a new log for each write, because the first failure stops the log from
+  // accepting any more.
+  const auto expect_sync_error = [](const auto &write) {
+    const test::TempDir dir;
+    const std::string path = dir.file("wal_sync_failure");
+    WAL wal(path);
 
-  // A pipe accepts the write but does not support fsync().
-  std::array<int, 2> pipe_fds{};
-  ASSERT_EQ(pipe(pipe_fds.data()), 0);
-  ASSERT_NE(dup2(pipe_fds[1], find_open_fd(path)), -1);
-  EXPECT_THROW(wal.log_put("key", "value"), std::system_error);
-  EXPECT_THROW(wal.log_remove("key"), std::system_error);
-  close(pipe_fds[0]);
-  close(pipe_fds[1]);
+    // A pipe accepts the write but does not support fsync().
+    std::array<int, 2> pipe_fds{};
+    ASSERT_EQ(pipe(pipe_fds.data()), 0);
+    ASSERT_NE(dup2(pipe_fds[1], find_open_fd(path)), -1);
+    try {
+      write(wal);
+      ADD_FAILURE() << "The write did not throw.";
+    } catch (const std::system_error &error) {
+      // Truncating a pipe fails too, but must not hide the first error.
+      EXPECT_TRUE(std::string_view(error.what()).contains("fsync"))
+          << error.what();
+    }
+    close(pipe_fds[0]);
+    close(pipe_fds[1]);
+  };
+
+  expect_sync_error([](WAL &wal) { wal.log_put("key", "value"); });
+  expect_sync_error([](WAL &wal) { wal.log_remove("key"); });
+}
+
+TEST(WALTest, WritesAfterFailedWriteSurviveReopen) {
+  const test::TempDir dir;
+  const std::string path = dir.file("wal_short_write");
+  {
+    WAL wal(path);
+    wal.log_put("before", "value");
+    const std::string before = read_file(path);
+
+    // Leave room for only part of the next record.
+    {
+      const ScopedFileSizeLimit limit(before.size() + 10);
+      EXPECT_THROW(wal.log_put("failed", "value"), std::system_error);
+    }
+    EXPECT_EQ(read_file(path), before);
+    {
+      const ScopedFileSizeLimit limit(before.size() + 10);
+      EXPECT_THROW(wal.log_remove("before"), std::system_error);
+    }
+    EXPECT_EQ(read_file(path), before);
+
+    wal.log_put("after1", "value1");
+    wal.log_put("after2", "value2");
+  }
+
+  Memtable memtable;
+  WAL wal(path);
+  wal.replay(memtable);
+
+  EXPECT_EQ(memtable.size(), 3U);
+  EXPECT_EQ(memtable.get("before"), "value");
+  EXPECT_EQ(memtable.get("after1"), "value1");
+  EXPECT_EQ(memtable.get("after2"), "value2");
+}
+
+TEST(WALTest, WritesThrowAfterFailedRollback) {
+  const test::TempDir dir;
+  const std::string path = dir.file("wal_rollback_failure");
+  {
+    WAL wal(path);
+    wal.log_put("before", "value");
+    const std::string before = read_file(path);
+
+    // A pipe supports neither fsync() nor ftruncate(), so both the write and
+    // its rollback fail.
+    const int wal_fd = find_open_fd(path);
+    const int log_fd = dup(wal_fd);
+    ASSERT_NE(log_fd, -1);
+    std::array<int, 2> pipe_fds{};
+    ASSERT_EQ(pipe(pipe_fds.data()), 0);
+    ASSERT_NE(dup2(pipe_fds[1], wal_fd), -1);
+    EXPECT_THROW(wal.log_put("failed", "value"), std::system_error);
+
+    // Restore the working descriptor, so that only the WAL's own record of the
+    // failure can make these writes throw.
+    ASSERT_NE(dup2(log_fd, wal_fd), -1);
+    close(log_fd);
+    close(pipe_fds[0]);
+    close(pipe_fds[1]);
+    EXPECT_THROW(wal.log_put("key", "value"), std::runtime_error);
+    EXPECT_THROW(wal.log_remove("before"), std::runtime_error);
+    EXPECT_EQ(read_file(path), before);
+  }
+
+  // Reopening the log makes it usable again.
+  Memtable memtable;
+  WAL wal(path);
+  wal.replay(memtable);
+  EXPECT_EQ(memtable.size(), 1U);
+  EXPECT_EQ(memtable.get("before"), "value");
+  EXPECT_NO_THROW(wal.log_put("after", "value"));
 }
 
 TEST(WALTest, OversizedWritesLeaveTheLogUnchanged) {

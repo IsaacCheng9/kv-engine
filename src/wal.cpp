@@ -52,6 +52,14 @@ void check_size(std::string_view field, std::size_t size,
   throw std::system_error(errno, std::generic_category(), message);
 }
 
+off_t get_file_size(int fd) {
+  struct stat file_info {};
+  if (fstat(fd, &file_info) == -1) {
+    throw_errno("WAL fstat failed");
+  }
+  return file_info.st_size;
+}
+
 void sync_file(int fd) {
   while (fsync(fd) == -1) {
     if (errno != EINTR) {
@@ -80,16 +88,6 @@ void append_field(std::string &record, std::string_view field) {
   const auto length = static_cast<uint32_t>(field.size());
   record.append(reinterpret_cast<const char *>(&length), sizeof(length));
   record.append(field);
-}
-
-// Complete `record` with its checksum, then write and sync it. A crash can
-// still cut the write short, so replay recomputes the checksum to tell a
-// complete record from a partial one.
-void append_record(int fd, std::string &record) {
-  const uint32_t checksum = update_crc(0, record.data(), record.size());
-  record.append(reinterpret_cast<const char *>(&checksum), sizeof(checksum));
-  kv::write_all(fd, record.data(), record.size());
-  sync_file(fd);
 }
 
 struct Record {
@@ -195,7 +193,7 @@ void WAL::log_put(std::string_view key, std::string_view value) {
   record.push_back(static_cast<char>(put_op));
   append_field(record, key);
   append_field(record, value);
-  append_record(fd_, record);
+  append_record(record);
 }
 
 void WAL::log_remove(std::string_view key) {
@@ -206,15 +204,39 @@ void WAL::log_remove(std::string_view key) {
                  sizeof(uint32_t));
   record.push_back(static_cast<char>(remove_op));
   append_field(record, key);
-  append_record(fd_, record);
+  append_record(record);
+}
+
+void WAL::append_record(std::string &record) {
+  if (failed_) {
+    throw std::runtime_error(
+        "WAL cannot accept writes: an earlier failed write was not removed");
+  }
+
+  // A crash can still cut the write short, so replay recomputes the checksum
+  // to tell a complete record from a partial one.
+  const uint32_t checksum = update_crc(0, record.data(), record.size());
+  record.append(reinterpret_cast<const char *>(&checksum), sizeof(checksum));
+
+  // Replay stops at the first partial record, so one left in place would hide
+  // every record appended after it. Cut the log back to its old size if the
+  // write fails, for example on a full disk. Do the same if only the sync
+  // fails, since it is then unknown which bytes reached the disk.
+  const off_t old_size = get_file_size(fd_);
+  try {
+    write_all(fd_, record.data(), record.size());
+    sync_file(fd_);
+  } catch (...) {
+    try {
+      truncate_log(fd_, old_size);
+    } catch (...) { failed_ = true; }
+    // Report the original error, even if the rollback failed as well.
+    throw;
+  }
 }
 
 void WAL::replay(Memtable &memtable) {
-  struct stat file_info {};
-  if (fstat(fd_, &file_info) == -1) {
-    throw_errno("WAL fstat failed");
-  }
-  const auto file_size = static_cast<uint64_t>(file_info.st_size);
+  const auto file_size = static_cast<uint64_t>(get_file_size(fd_));
 
   // Apply records from the start, moving `last_good_offset` past each one that
   // decodes cleanly:

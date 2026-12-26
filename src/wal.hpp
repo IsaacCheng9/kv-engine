@@ -28,9 +28,13 @@ public:
 
   // Append one record and sync it to disk before returning. Both log methods
   // throw `std::invalid_argument`, leaving the log untouched, if the key or
-  // value exceeds its limit. They throw `std::system_error` if the write or
-  // sync fails, in which case the log may hold all, part, or none of the
-  // record.
+  // value exceeds its limit.
+  //
+  // They throw `std::system_error` if the write or sync fails, after removing
+  // whatever was written, so a failed call leaves no record behind. If the
+  // removal fails too, the log may still hold all or part of the record. Later
+  // records could then be unreachable, so every later call to either method
+  // throws `std::runtime_error` until the log is reopened and replayed.
   void log_put(std::string_view key, std::string_view value);
   void log_remove(std::string_view key);
 
@@ -52,7 +56,14 @@ public:
   void clear();
 
 private:
+  // Complete `record` with its checksum, then write and sync it. If either step
+  // fails, cut the log back to its old size, or set `failed_` if that fails
+  // too.
+  void append_record(std::string &record);
+
   int fd_;
+  // Set for good once a failed append could not be rolled back.
+  bool failed_ = false;
 };
 } // namespace kv
 
