@@ -12,7 +12,7 @@
 #include "test_utils.hpp"
 #include <cerrno>
 #include <csignal>
-#include <cstdlib>
+#include <dlfcn.h>
 #include <fcntl.h>
 #include <filesystem>
 #include <format>
@@ -24,6 +24,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <sys/file.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -31,6 +32,29 @@
 #include <type_traits>
 #include <unistd.h>
 #include <utility>
+
+namespace {
+
+// How many of the next flock() calls to fail, and the errno to fail them with.
+int flock_failures = 0;
+int flock_error = 0;
+
+} // namespace
+
+// Stand in for flock() in the engine library, which is linked statically, so
+// that tests can force errors a real file system rarely returns. Forward every
+// other call to the real function. The exception specification copies the
+// system header's, which differs between platforms.
+extern "C" int flock(int fd, int operation) noexcept(noexcept(::flock(0, 0))) {
+  if (flock_failures > 0) {
+    --flock_failures;
+    errno = flock_error;
+    return -1;
+  }
+  static const auto real_flock =
+      reinterpret_cast<int (*)(int, int)>(dlsym(RTLD_NEXT, "flock"));
+  return real_flock(fd, operation);
+}
 
 namespace kv {
 
@@ -370,20 +394,31 @@ TEST(DirectoryLockTest, MissingDirectoryIsNotReportedAsInUse) {
   }
 }
 
-TEST(DirectoryLockTest, UnsupportedLockIsNotReportedAsInUse) {
-#ifdef __APPLE__
+TEST(DirectoryLockTest, InterruptedLockIsRetried) {
   const test::TempDir dir;
-  // macOS can open a FIFO for reading and writing, but not flock() it.
-  ASSERT_EQ(mkfifo(dir.file("LOCK").c_str(), 0644), 0);
+  const std::string data_dir = dir.path().string();
+
+  flock_error = EINTR;
+  flock_failures = 2;
+  const DirectoryLock lock(data_dir);
+
+  EXPECT_EQ(flock_failures, 0);
+  EXPECT_TRUE(rejection_message(data_dir).has_value());
+}
+
+TEST(DirectoryLockTest, FailedLockIsNotReportedAsInUse) {
+  const test::TempDir dir;
+
+  flock_error = ENOLCK;
+  flock_failures = 1;
   try {
     const DirectoryLock lock(dir.path().string());
     FAIL() << "Continued without holding the lock";
   } catch (const std::system_error &e) {
+    EXPECT_EQ(e.code(), std::errc::no_lock_available);
     EXPECT_NE(std::string(e.what()).find("Failed to lock"), std::string::npos);
   }
-#else
-  GTEST_SKIP() << "Only macOS is known to reject flock() on a FIFO";
-#endif
+  EXPECT_EQ(read_file(dir.file("LOCK")), "");
 }
 
 } // namespace
