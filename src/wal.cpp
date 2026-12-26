@@ -55,7 +55,7 @@ void check_size(std::string_view field, std::size_t size,
 }
 
 off_t get_file_size(int fd) {
-  struct stat file_info {};
+  struct stat file_info = {};
   if (fstat(fd, &file_info) == -1) {
     throw_errno("WAL fstat failed");
   }

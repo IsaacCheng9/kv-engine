@@ -33,10 +33,10 @@ namespace {
 // Return the descriptor a WAL has open on `path`. Tests swap or close it to
 // make real system calls fail, without a fault-injection hook in the WAL.
 [[nodiscard]] int find_open_fd(const std::string &path) {
-  struct stat target {};
+  struct stat target = {};
   if (stat(path.c_str(), &target) == 0) {
     for (int fd = 0; fd < 1024; ++fd) {
-      struct stat candidate {};
+      struct stat candidate = {};
       if (fstat(fd, &candidate) == 0 && candidate.st_dev == target.st_dev &&
           candidate.st_ino == target.st_ino) {
         return fd;
@@ -63,7 +63,7 @@ public:
   explicit ScopedFileSizeLimit(std::uintmax_t size) {
     // A write at the limit also raises SIGXFSZ, which kills the process by
     // default.
-    struct sigaction ignore {};
+    struct sigaction ignore = {};
     ignore.sa_handler = SIG_IGN;
     EXPECT_EQ(sigaction(SIGXFSZ, &ignore, &old_action_), 0);
 
@@ -84,8 +84,8 @@ public:
   ScopedFileSizeLimit &operator=(ScopedFileSizeLimit &&) = delete;
 
 private:
-  struct rlimit old_limit_ {};
-  struct sigaction old_action_ {};
+  struct rlimit old_limit_ = {};
+  struct sigaction old_action_ = {};
 };
 
 void append_to_file(const std::string &path, std::string_view bytes) {
