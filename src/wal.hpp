@@ -12,7 +12,8 @@ class Memtable;
 class WAL {
 public:
   // Largest key and value the log accepts. Records store lengths as 32-bit
-  // prefixes, so the limits must stay below `UINT32_MAX`.
+  // prefixes, and SSTables reserve a value length of `UINT32_MAX` to mark a
+  // tombstone, so the limits must stay below it.
   static constexpr std::size_t max_key_size = 1024 * 1024;        // 1 MiB
   static constexpr std::size_t max_value_size = 64 * 1024 * 1024; // 64 MiB
 
@@ -30,7 +31,8 @@ public:
   // throw `std::invalid_argument`, leaving the log untouched, if the key or
   // value exceeds its limit.
   //
-  // They throw `std::system_error` if the write or sync fails, after removing
+  // They throw `std::system_error` if the write or sync fails, or
+  // `std::runtime_error` if the write makes no progress, after removing
   // whatever was written, so a failed call leaves no record behind. If the
   // removal fails too, the log may still hold all or part of the record. Later
   // records could then be unreachable, so every later call to either method

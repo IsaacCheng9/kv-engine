@@ -35,7 +35,9 @@ uint32_t update_crc(uint32_t crc, const void *data, std::size_t size) {
   return crc32(crc, static_cast<const Bytef *>(data), size);
 }
 
-// A length of `UINT32_MAX` or more could not be stored in a length prefix.
+// Lengths must fit in a 32-bit prefix. The bounds are strict because SSTables
+// store `UINT32_MAX` in place of a value's length to mark a tombstone, so a
+// value of that size would read back as deleted.
 static_assert(kv::WAL::max_key_size < UINT32_MAX);
 static_assert(kv::WAL::max_value_size < UINT32_MAX);
 
