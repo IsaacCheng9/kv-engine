@@ -38,8 +38,8 @@ private:
 class DirectoryLock {
 public:
   // Throws `DirectoryInUseError` if the directory already has an owner, or
-  // `std::system_error` (with errno) if the lock file cannot be opened, locked
-  // or written.
+  // `std::system_error` (with errno) if the lock file cannot be opened or
+  // locked. Failing to record the owner's PID is not an error.
   explicit DirectoryLock(const std::string &data_dir);
 
 private:

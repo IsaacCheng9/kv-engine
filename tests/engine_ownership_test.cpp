@@ -10,6 +10,8 @@
 #include "directory_lock.hpp"
 #include "engine.hpp"
 #include "test_utils.hpp"
+#include <cerrno>
+#include <csignal>
 #include <cstdint>
 #include <cstdlib>
 #include <fcntl.h>
@@ -23,6 +25,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <system_error>
@@ -70,6 +73,39 @@ std::optional<std::string> rejection_message(const std::string &data_dir) {
   } catch (const DirectoryInUseError &e) { return e.what(); }
   return std::nullopt;
 }
+
+// Make every write that would grow a file fail with EFBIG while in scope, as a
+// portable stand-in for a full disk. Keep the scope small, because the limit
+// applies to the whole process, including any test output sent to a file.
+class FileGrowthBlocker {
+public:
+  FileGrowthBlocker() {
+    if (getrlimit(RLIMIT_FSIZE, &previous_limit_) == -1) {
+      throw std::system_error(errno, std::generic_category(), "getrlimit");
+    }
+    // Ignore SIGXFSZ, which would otherwise kill the process on such a write.
+    previous_handler_ = std::signal(SIGXFSZ, SIG_IGN);
+    rlimit blocked = previous_limit_;
+    blocked.rlim_cur = 0;
+    if (setrlimit(RLIMIT_FSIZE, &blocked) == -1) {
+      const int error = errno;
+      std::signal(SIGXFSZ, previous_handler_);
+      throw std::system_error(error, std::generic_category(), "setrlimit");
+    }
+  }
+
+  ~FileGrowthBlocker() {
+    setrlimit(RLIMIT_FSIZE, &previous_limit_);
+    std::signal(SIGXFSZ, previous_handler_);
+  }
+
+  FileGrowthBlocker(const FileGrowthBlocker &) = delete;
+  FileGrowthBlocker &operator=(const FileGrowthBlocker &) = delete;
+
+private:
+  rlimit previous_limit_{};
+  void (*previous_handler_)(int) = SIG_DFL;
+};
 
 std::string current_pid_line() { return std::format("{}\n", getpid()); }
 
@@ -204,6 +240,23 @@ TEST(DirectoryLockTest, RejectionToleratesInvalidPid) {
     // The rejected opener must not repair or replace the owner's file.
     EXPECT_EQ(read_file(dir.file("LOCK")), contents);
   }
+}
+
+TEST(DirectoryLockTest, FailureToRecordPidStillAcquiresLock) {
+  const test::TempDir dir;
+  const std::string data_dir = dir.path().string();
+
+  std::optional<DirectoryLock> owner;
+  {
+    const FileGrowthBlocker blocker;
+    ASSERT_NO_THROW(owner.emplace(data_dir));
+  }
+  ASSERT_EQ(read_file(dir.file("LOCK")), "") << "The PID write did not fail";
+
+  EXPECT_EQ(
+      rejection_message(data_dir),
+      std::format("Data directory '{}' is already in use (owner PID unknown)",
+                  data_dir));
 }
 
 TEST(DirectoryLockTest, DeadOwnerDoesNotBlockNextOwner) {

@@ -3,6 +3,7 @@
 #include <array>
 #include <cerrno>
 #include <charconv>
+#include <exception>
 #include <fcntl.h>
 #include <format>
 #include <optional>
@@ -48,6 +49,24 @@ std::optional<pid_t> read_owner_pid(int fd) {
   return pid;
 }
 
+// Replace the contents of the lock file with the current PID. Best effort: the
+// PID only improves an error message, so a full disk must not stop the holder
+// of the lock from opening its data.
+void record_owner_pid(int fd) noexcept {
+  try {
+    // Truncate first so that no tail of a longer stale entry survives. A
+    // rejected opener reading in between sees an empty file and reports an
+    // unknown PID.
+    if (::ftruncate(fd, 0) == -1) {
+      return;
+    }
+    const std::string pid_line = std::format("{}\n", ::getpid());
+    kv::write_all(fd, pid_line.data(), pid_line.size());
+  } catch (const std::exception &) {
+    // Continue without a recorded PID, as the lock itself is already held.
+  }
+}
+
 } // namespace
 
 namespace kv {
@@ -87,16 +106,7 @@ DirectoryLock::DirectoryLock(const std::string &data_dir)
                             std::format("Failed to lock '{}/LOCK'", data_dir));
   }
 
-  // Truncate first so that no tail of a longer stale entry survives. A rejected
-  // opener reading in between sees an empty file and reports an unknown PID.
-  if (::ftruncate(fd_.get(), 0) == -1) {
-    const int error = errno;
-    throw std::system_error(
-        error, std::generic_category(),
-        std::format("Failed to truncate '{}/LOCK'", data_dir));
-  }
-  const std::string pid_line = std::format("{}\n", ::getpid());
-  write_all(fd_.get(), pid_line.data(), pid_line.size());
+  record_owner_pid(fd_.get());
 
   // Leave the file in place on release. Unlinking it would let one opener lock
   // the removed file while another creates and locks a new one.
