@@ -26,8 +26,11 @@ public:
   WAL(WAL &&) = delete;
   WAL &operator=(WAL &&) = delete;
 
-  // Both log methods throw `std::invalid_argument`, leaving the log untouched,
-  // if the key or value exceeds its limit.
+  // Append one record and sync it to disk before returning. Both log methods
+  // throw `std::invalid_argument`, leaving the log untouched, if the key or
+  // value exceeds its limit. They throw `std::system_error` if the write or
+  // sync fails, in which case the log may hold all, part, or none of the
+  // record.
   void log_put(std::string_view key, std::string_view value);
   void log_remove(std::string_view key);
   void replay(Memtable &memtable);

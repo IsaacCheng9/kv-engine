@@ -1,6 +1,7 @@
 #include "memtable.hpp"
 #include "test_utils.hpp"
 #include "wal.hpp"
+#include <array>
 #include <filesystem>
 #include <fstream>
 #include <gtest/gtest.h>
@@ -8,6 +9,8 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <sys/stat.h>
+#include <system_error>
 #include <unistd.h>
 
 namespace kv {
@@ -18,6 +21,42 @@ namespace {
   std::ifstream file(path, std::ios::binary);
   return {std::istreambuf_iterator<char>(file), {}};
 }
+
+// Return the descriptor a WAL has open on `path`. Tests swap or close it to
+// make real system calls fail, without a fault-injection hook in the WAL.
+[[nodiscard]] int find_open_fd(const std::string &path) {
+  struct stat target {};
+  if (stat(path.c_str(), &target) == 0) {
+    for (int fd = 0; fd < 1024; ++fd) {
+      struct stat candidate {};
+      if (fstat(fd, &candidate) == 0 && candidate.st_dev == target.st_dev &&
+          candidate.st_ino == target.st_ino) {
+        return fd;
+      }
+    }
+  }
+  throw std::runtime_error("No open descriptor for " + path);
+}
+
+// Two puts and a remove as they are laid out on disk: opcode, key length, key,
+// value length and value for puts, CRC32. Integers are little-endian.
+constexpr std::string_view golden_log{"\x01"
+                                      "\x04\x00\x00\x00"
+                                      "key1"
+                                      "\x06\x00\x00\x00"
+                                      "value1"
+                                      "\xbf\xd1\xd5\x98"
+                                      "\x01"
+                                      "\x04\x00\x00\x00"
+                                      "key2"
+                                      "\x06\x00\x00\x00"
+                                      "value2"
+                                      "\x04\xe6\x3e\x98"
+                                      "\x02"
+                                      "\x04\x00\x00\x00"
+                                      "key1"
+                                      "\x9e\x89\xad\x41",
+                                      59};
 
 TEST(WALTest, ConstructionWithValidPath) {
   const test::TempDir dir;
@@ -92,6 +131,47 @@ TEST(WALTest, ReplayOnEmptyFile) {
   }
 
   EXPECT_TRUE(memtable.get("anykey").has_value() == false);
+}
+
+TEST(WALTest, WritesMatchGoldenBytes) {
+  const test::TempDir dir;
+  const std::string path = dir.file("wal_golden_write");
+  WAL wal(path);
+  wal.log_put("key1", "value1");
+  wal.log_put("key2", "value2");
+  wal.log_remove("key1");
+
+  EXPECT_EQ(read_file(path), golden_log);
+}
+
+TEST(WALTest, ReplayReadsGoldenBytes) {
+  const test::TempDir dir;
+  const std::string path = dir.file("wal_golden_replay");
+  std::ofstream(path, std::ios::binary) << golden_log;
+
+  Memtable memtable;
+  WAL wal(path);
+  wal.replay(memtable);
+
+  EXPECT_EQ(memtable.size(), 2U);
+  EXPECT_FALSE(memtable.get("key1").has_value());
+  EXPECT_EQ(memtable.get("key2"), "value2");
+  EXPECT_EQ(read_file(path), golden_log);
+}
+
+TEST(WALTest, WritesThrowWhenSyncFails) {
+  const test::TempDir dir;
+  const std::string path = dir.file("wal_sync_failure");
+  WAL wal(path);
+
+  // A pipe accepts the write but does not support fsync().
+  std::array<int, 2> pipe_fds{};
+  ASSERT_EQ(pipe(pipe_fds.data()), 0);
+  ASSERT_NE(dup2(pipe_fds[1], find_open_fd(path)), -1);
+  EXPECT_THROW(wal.log_put("key", "value"), std::system_error);
+  EXPECT_THROW(wal.log_remove("key"), std::system_error);
+  close(pipe_fds[0]);
+  close(pipe_fds[1]);
 }
 
 TEST(WALTest, OversizedWritesLeaveTheLogUnchanged) {
