@@ -23,6 +23,19 @@ uint32_t update_crc(uint32_t crc, const void *data, std::size_t size) {
   }
   return crc32(crc, static_cast<const Bytef *>(data), size);
 }
+
+// A length of `UINT32_MAX` or more could not be stored in a length prefix.
+static_assert(kv::WAL::max_key_size < UINT32_MAX);
+static_assert(kv::WAL::max_value_size < UINT32_MAX);
+
+void check_size(std::string_view field, std::size_t size,
+                std::size_t max_size) {
+  if (size > max_size) {
+    throw std::invalid_argument(
+        std::format("WAL {} size {} exceeds the maximum of {} bytes", field,
+                    size, max_size));
+  }
+}
 } // namespace
 
 namespace kv {
@@ -38,6 +51,9 @@ WAL::WAL(const std::string &path) {
 WAL::~WAL() { close(fd_); }
 
 void WAL::log_put(std::string_view key, std::string_view value) {
+  check_size("key", key.size(), max_key_size);
+  check_size("value", value.size(), max_value_size);
+
   static constexpr uint8_t put_op = 0x01;
   write_all(fd_, &put_op, sizeof(put_op));
 
@@ -68,6 +84,8 @@ void WAL::log_put(std::string_view key, std::string_view value) {
 }
 
 void WAL::log_remove(std::string_view key) {
+  check_size("key", key.size(), max_key_size);
+
   static constexpr uint8_t remove_op = 0x02;
   write_all(fd_, &remove_op, sizeof(remove_op));
 

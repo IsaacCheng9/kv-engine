@@ -1,6 +1,7 @@
 #ifndef KV_ENGINE_WAL_HPP
 #define KV_ENGINE_WAL_HPP
 
+#include <cstddef>
 #include <string>
 #include <string_view>
 
@@ -10,6 +11,11 @@ class Memtable;
 
 class WAL {
 public:
+  // Largest key and value the log accepts. Records store lengths as 32-bit
+  // prefixes, so the limits must stay below `UINT32_MAX`.
+  static constexpr std::size_t max_key_size = 1024 * 1024;        // 1 MiB
+  static constexpr std::size_t max_value_size = 64 * 1024 * 1024; // 64 MiB
+
   explicit WAL(const std::string &path);
   ~WAL();
 
@@ -20,6 +26,8 @@ public:
   WAL(WAL &&) = delete;
   WAL &operator=(WAL &&) = delete;
 
+  // Both log methods throw `std::invalid_argument`, leaving the log untouched,
+  // if the key or value exceeds its limit.
   void log_put(std::string_view key, std::string_view value);
   void log_remove(std::string_view key);
   void replay(Memtable &memtable);

@@ -2,7 +2,9 @@
 #include "test_utils.hpp"
 #include "wal.hpp"
 #include <filesystem>
+#include <fstream>
 #include <gtest/gtest.h>
+#include <iterator>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -11,6 +13,11 @@
 namespace kv {
 
 namespace {
+
+[[nodiscard]] std::string read_file(const std::string &path) {
+  std::ifstream file(path, std::ios::binary);
+  return {std::istreambuf_iterator<char>(file), {}};
+}
 
 TEST(WALTest, ConstructionWithValidPath) {
   const test::TempDir dir;
@@ -85,6 +92,45 @@ TEST(WALTest, ReplayOnEmptyFile) {
   }
 
   EXPECT_TRUE(memtable.get("anykey").has_value() == false);
+}
+
+TEST(WALTest, OversizedWritesLeaveTheLogUnchanged) {
+  const test::TempDir dir;
+  const std::string path = dir.file("wal_oversized");
+  WAL wal(path);
+  wal.log_put("key1", "value1");
+  const std::string before = read_file(path);
+
+  const std::string big_key(WAL::max_key_size + 1, 'k');
+  const std::string big_value(WAL::max_value_size + 1, 'v');
+  EXPECT_THROW(wal.log_put(big_key, "value"), std::invalid_argument);
+  EXPECT_THROW(wal.log_put("key", big_value), std::invalid_argument);
+  EXPECT_THROW(wal.log_remove(big_key), std::invalid_argument);
+
+  EXPECT_EQ(read_file(path), before);
+}
+
+TEST(WALTest, WritesAtTheSizeLimitsRoundTrip) {
+  const test::TempDir dir;
+  const std::string path = dir.file("wal_at_limits");
+  const std::string put_key(WAL::max_key_size, 'p');
+  const std::string removed_key(WAL::max_key_size, 'r');
+  const std::string value(WAL::max_value_size, 'v');
+  {
+    WAL wal(path);
+    wal.log_put(put_key, value);
+    wal.log_put(removed_key, "value");
+    wal.log_remove(removed_key);
+  }
+
+  Memtable memtable;
+  WAL wal(path);
+  wal.replay(memtable);
+
+  // Compare with EXPECT_TRUE so a failure does not print 64 MiB.
+  EXPECT_TRUE(memtable.get(put_key) == value);
+  EXPECT_FALSE(memtable.get(removed_key).has_value());
+  EXPECT_EQ(memtable.size(), 2U);
 }
 
 TEST(WALTest, NullStringViewsRoundTrip) {
