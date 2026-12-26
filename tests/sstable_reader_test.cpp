@@ -13,6 +13,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <sys/stat.h>
 #include <unistd.h>
 
 namespace kv {
@@ -20,6 +21,7 @@ namespace kv {
 namespace {
 
 constexpr std::size_t footer_size = 3 * sizeof(uint64_t);
+constexpr const char *out_of_bounds = "runs past the end of its block";
 
 std::string read_file(const std::string &path) {
   std::ifstream file(path, std::ios::binary);
@@ -54,6 +56,36 @@ std::string valid_sstable_bytes(const test::TempDir &dir) {
     writer.finalise();
   }
   return read_file(path);
+}
+
+// Hold the offsets of the blocks in an SSTable, as recorded in its footer.
+struct Layout {
+  explicit Layout(const std::string &bytes)
+      : footer(bytes.size() - footer_size),
+        index(read_integer<uint64_t>(bytes, footer)),
+        bloom_filter(read_integer<uint64_t>(bytes, footer + sizeof(uint64_t))) {
+  }
+
+  std::size_t footer;
+  std::size_t index;
+  std::size_t bloom_filter;
+};
+
+// Run `action` and return the message of the std::runtime_error it throws, or
+// an empty string if it throws nothing. Tests match on the message because a
+// late check, or hitting the end of the file, would throw the same type.
+template <typename Action> std::string runtime_error_message(Action action) {
+  try {
+    action();
+  } catch (const std::runtime_error &error) { return error.what(); }
+  return "";
+}
+
+// Write `bytes` to a file and return the error from opening it as an SSTable.
+std::string load_error(const test::TempDir &dir, const std::string &bytes) {
+  const std::string path = dir.file("corrupt");
+  write_file(path, bytes);
+  return runtime_error_message([&] { SSTableReader reader(path); });
 }
 
 // Return the descriptor number the next open() would use. POSIX always picks
@@ -150,17 +182,189 @@ TEST(SSTableReaderTest, FailedConstructionClosesFileDescriptor) {
   const test::TempDir dir;
   const std::string path = dir.file("corrupt");
   std::string bytes = valid_sstable_bytes(dir);
-  const std::size_t footer_start = bytes.size() - footer_size;
-  const auto bloom_filter_offset =
-      read_integer<uint64_t>(bytes, footer_start + sizeof(uint64_t));
   // Clear the filter's bit count, which fails after the file has been opened.
-  overwrite_integer<uint64_t>(bytes, bloom_filter_offset, 0);
+  overwrite_integer<uint64_t>(bytes, Layout(bytes).bloom_filter, 0);
   write_file(path, bytes);
 
   const int expected = next_free_descriptor();
   ASSERT_NE(expected, -1);
   EXPECT_THROW(SSTableReader reader(path), std::runtime_error);
   EXPECT_EQ(next_free_descriptor(), expected);
+}
+
+TEST(SSTableReaderTest, LoadErrorNamesTheFile) {
+  const test::TempDir dir;
+  EXPECT_PRED_FORMAT2(testing::IsSubstring, dir.file("corrupt"),
+                      load_error(dir, ""));
+}
+
+TEST(SSTableReaderTest, RejectsFileSmallerThanFooter) {
+  const test::TempDir dir;
+  for (std::size_t size = 0; size < footer_size; ++size) {
+    SCOPED_TRACE(size);
+    EXPECT_PRED_FORMAT2(testing::IsSubstring, "too small to contain a footer",
+                        load_error(dir, std::string(size, '\0')));
+  }
+}
+
+TEST(SSTableReaderTest, RejectsUnseekableFile) {
+  const test::TempDir dir;
+  const std::string path = dir.file("fifo");
+  ASSERT_EQ(mkfifo(path.c_str(), 0600), 0);
+  // Hold the write end open so that the reader's open() doesn't block.
+  const int fd = open(path.c_str(), O_RDWR);
+  ASSERT_NE(fd, -1);
+  EXPECT_PRED_FORMAT2(
+      testing::IsSubstring, "lseek failed",
+      runtime_error_message([&] { SSTableReader reader(path); }));
+  close(fd);
+}
+
+TEST(SSTableReaderTest, RejectsTruncationThatDecodesAsHugeBloomFilter) {
+  const test::TempDir dir;
+  const std::string path = dir.file("full");
+  {
+    SSTableWriter writer(path);
+    const std::string value(100, 'v');
+    writer.add_entry("key0000000000000", value);
+    writer.add_entry("key0000000000001", value);
+    writer.finalise();
+  }
+
+  // Cut the file just after the second entry's value length. The last eight
+  // bytes are then "0001" and 100, which decode as a size of around 400 GiB.
+  const std::string bytes = read_file(path).substr(0, 148);
+  ASSERT_EQ(read_integer<uint64_t>(bytes, 140), 0x6431303030U);
+  EXPECT_PRED_FORMAT2(testing::IsSubstring,
+                      "invalid Bloom filter offset or size",
+                      load_error(dir, bytes));
+}
+
+TEST(SSTableReaderTest, RejectsTruncationAtEveryLength) {
+  const test::TempDir dir;
+  const std::string bytes = valid_sstable_bytes(dir);
+  EXPECT_EQ(load_error(dir, bytes), "");
+  for (std::size_t size = 0; size < bytes.size(); ++size) {
+    SCOPED_TRACE(size);
+    EXPECT_NE(load_error(dir, bytes.substr(0, size)), "");
+  }
+}
+
+TEST(SSTableReaderTest, RejectsInvalidBloomFilterLocation) {
+  const test::TempDir dir;
+  const std::string valid = valid_sstable_bytes(dir);
+  const Layout layout(valid);
+  const uint64_t valid_size = layout.footer - layout.bloom_filter;
+
+  struct Case {
+    uint64_t offset;
+    uint64_t size;
+  };
+  const Case cases[] = {
+      {layout.bloom_filter, valid_size - 1},
+      {layout.bloom_filter, valid_size + 1},
+      {layout.bloom_filter, uint64_t{1} << 40},
+      {layout.bloom_filter, UINT64_MAX},
+      {layout.footer + 1, 0},
+      {UINT64_MAX, valid_size},
+      // The offset and size add up to the footer's offset, but only by
+      // wrapping around.
+      {UINT64_MAX - 7, layout.footer + 8},
+      {layout.footer + 1, UINT64_MAX},
+  };
+  for (const auto &[offset, size] : cases) {
+    SCOPED_TRACE(testing::Message() << "offset " << offset << " size " << size);
+    std::string bytes = valid;
+    overwrite_integer(bytes, layout.footer + sizeof(uint64_t), offset);
+    overwrite_integer(bytes, layout.footer + 2 * sizeof(uint64_t), size);
+    EXPECT_PRED_FORMAT2(testing::IsSubstring,
+                        "invalid Bloom filter offset or size",
+                        load_error(dir, bytes));
+  }
+}
+
+TEST(SSTableReaderTest, RejectsInvalidBloomFilterContents) {
+  const test::TempDir dir;
+  std::string bytes = valid_sstable_bytes(dir);
+  overwrite_integer(bytes, Layout(bytes).bloom_filter, UINT64_MAX);
+  EXPECT_PRED_FORMAT2(testing::IsSubstring, "Bloom filter bit array",
+                      load_error(dir, bytes));
+}
+
+TEST(SSTableReaderTest, RejectsIndexOffsetPastBloomFilter) {
+  const test::TempDir dir;
+  const std::string valid = valid_sstable_bytes(dir);
+  const Layout layout(valid);
+  for (const uint64_t offset :
+       {uint64_t{layout.bloom_filter + 1}, uint64_t{UINT64_MAX}}) {
+    SCOPED_TRACE(offset);
+    std::string bytes = valid;
+    overwrite_integer(bytes, layout.footer, offset);
+    EXPECT_PRED_FORMAT2(testing::IsSubstring, "invalid index offset",
+                        load_error(dir, bytes));
+  }
+}
+
+TEST(SSTableReaderTest, RejectsEmptyIndex) {
+  const test::TempDir dir;
+  const std::string path = dir.file("empty");
+  {
+    SSTableWriter writer(path);
+    writer.finalise();
+  }
+  EXPECT_PRED_FORMAT2(testing::IsSubstring, "index is empty",
+                      load_error(dir, read_file(path)));
+
+  // An index offset that skips every index entry has the same effect.
+  std::string bytes = valid_sstable_bytes(dir);
+  const Layout layout(bytes);
+  overwrite_integer<uint64_t>(bytes, layout.footer, layout.bloom_filter);
+  EXPECT_PRED_FORMAT2(testing::IsSubstring, "index is empty",
+                      load_error(dir, bytes));
+}
+
+TEST(SSTableReaderTest, RejectsIndexKeyLengthPastIndexBlock) {
+  const test::TempDir dir;
+  const std::string valid = valid_sstable_bytes(dir);
+  const Layout layout(valid);
+  // Each index entry is a 4-byte length, a 4-byte key, and an 8-byte offset.
+  const std::size_t last_entry = layout.index + 16;
+  ASSERT_EQ(last_entry + 16, layout.bloom_filter);
+  // The first length leaves no room for the data offset after the key, the
+  // second puts the key itself past the block, and the third is the maximum.
+  for (const uint32_t key_length : {5U, 13U, UINT32_MAX}) {
+    SCOPED_TRACE(key_length);
+    std::string bytes = valid;
+    overwrite_integer(bytes, last_entry, key_length);
+    EXPECT_PRED_FORMAT2(testing::IsSubstring, out_of_bounds,
+                        load_error(dir, bytes));
+  }
+}
+
+TEST(SSTableReaderTest, RejectsIndexThatStopsShortOfBloomFilter) {
+  const test::TempDir dir;
+  std::string bytes = valid_sstable_bytes(dir);
+  const Layout layout(bytes);
+  // Shrinking the last key by two bytes leaves two bytes unaccounted for, which
+  // is too few for another entry's key length.
+  overwrite_integer<uint32_t>(bytes, layout.index + 16, 2);
+  // Keep the shifted data offset in range, so that only the gap is invalid.
+  overwrite_integer<uint64_t>(bytes, layout.index + 22, 0);
+  EXPECT_PRED_FORMAT2(testing::IsSubstring, out_of_bounds,
+                      load_error(dir, bytes));
+}
+
+TEST(SSTableReaderTest, RejectsDataOffsetOutsideDataBlock) {
+  const test::TempDir dir;
+  const std::string valid = valid_sstable_bytes(dir);
+  const Layout layout(valid);
+  for (const uint64_t offset : {uint64_t{layout.index}, uint64_t{UINT64_MAX}}) {
+    SCOPED_TRACE(offset);
+    std::string bytes = valid;
+    overwrite_integer(bytes, layout.index + 8, offset);
+    EXPECT_PRED_FORMAT2(testing::IsSubstring, "points outside the data block",
+                        load_error(dir, bytes));
+  }
 }
 
 } // namespace

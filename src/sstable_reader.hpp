@@ -14,6 +14,8 @@ namespace kv {
 
 class SSTableReader {
 public:
+  // Throws `std::runtime_error` if the file can't be opened, or if its footer,
+  // index, or Bloom filter is truncated or corrupt.
   explicit SSTableReader(const std::string &path);
   ~SSTableReader();
 
@@ -42,7 +44,11 @@ private:
   // which makes the destructor close the descriptor if loading throws.
   explicit SSTableReader(int fd) : fd_(fd) {}
 
+  // Read and validate the footer, index, and Bloom filter.
+  void load();
+
   int fd_;
+  // Never empty once loaded, so min_key() and max_key() are always valid.
   std::vector<std::pair<std::string, uint64_t>> index_;
   uint64_t data_end_; // Offset where the index block starts.
   // Sequential read cursor used by seek_to_first() / next_entry() to support
