@@ -386,12 +386,13 @@ constexpr CorruptEntryCase corrupt_entry_cases[] = {
     {value_length_offset, UINT32_MAX - 1},
 };
 
-// Write an SSTable holding "key1" -> "value1" with one length overwritten.
+// Write an SSTable holding "key1" -> `value` with one length overwritten.
 void write_corrupt_entry(const std::string &path,
-                         const CorruptEntryCase &corrupt_case) {
+                         const CorruptEntryCase &corrupt_case,
+                         const std::string &value = "value1") {
   {
     SSTableWriter writer(path);
-    writer.add_entry("key1", "value1");
+    writer.add_entry("key1", value);
     writer.finalise();
   }
   std::string bytes = read_file(path);
@@ -437,13 +438,26 @@ TEST(SSTableReaderTest, NextEntryRejectsLengthsPastDataBlock) {
     SSTableReader reader(path);
     std::string key;
     std::optional<std::string> value;
-    const auto read_next = [&] { (void)reader.next_entry(key, value); };
-    EXPECT_PRED_FORMAT2(testing::IsSubstring, out_of_bounds,
-                        runtime_error_message(read_next));
-    // Calling again must report the same entry rather than resume inside it.
-    EXPECT_PRED_FORMAT2(testing::IsSubstring, out_of_bounds,
-                        runtime_error_message(read_next));
+    EXPECT_PRED_FORMAT2(
+        testing::IsSubstring, out_of_bounds,
+        runtime_error_message([&] { (void)reader.next_entry(key, value); }));
   }
+}
+
+TEST(SSTableReaderTest, NextEntryDoesNotAdvancePastCorruptEntry) {
+  const test::TempDir dir;
+  const std::string path = dir.file("corrupt");
+  // Eight zero bytes also parse as an entry with an empty key and value, so a
+  // reader that resumed inside the corrupt entry would return that instead.
+  write_corrupt_entry(path, {value_length_offset, 9}, std::string(8, '\0'));
+  SSTableReader reader(path);
+  std::string key;
+  std::optional<std::string> value;
+  const auto read_next = [&] { (void)reader.next_entry(key, value); };
+  EXPECT_PRED_FORMAT2(testing::IsSubstring, out_of_bounds,
+                      runtime_error_message(read_next));
+  EXPECT_PRED_FORMAT2(testing::IsSubstring, out_of_bounds,
+                      runtime_error_message(read_next));
 }
 
 TEST(SSTableReaderTest, NextEntryRejectsKeyLengthFieldPastDataBlock) {

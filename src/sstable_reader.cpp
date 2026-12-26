@@ -2,7 +2,6 @@
 #include "io_utils.hpp"
 #include <algorithm>
 #include <cerrno>
-#include <cstddef>
 #include <cstdint>
 #include <stdexcept>
 #include <string>
