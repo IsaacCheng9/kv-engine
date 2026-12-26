@@ -368,6 +368,22 @@ TEST(DirectoryLockTest, MissingDirectoryIsNotReportedAsInUse) {
   }
 }
 
+TEST(DirectoryLockTest, UnsupportedLockIsNotReportedAsInUse) {
+#ifdef __APPLE__
+  const test::TempDir dir;
+  // macOS can open a FIFO for reading and writing, but not flock() it.
+  ASSERT_EQ(mkfifo(dir.file("LOCK").c_str(), 0644), 0);
+  try {
+    const DirectoryLock lock(dir.path().string());
+    FAIL() << "Continued without holding the lock";
+  } catch (const std::system_error &e) {
+    EXPECT_NE(std::string(e.what()).find("Failed to lock"), std::string::npos);
+  }
+#else
+  GTEST_SKIP() << "Only macOS is known to reject flock() on a FIFO";
+#endif
+}
+
 } // namespace
 
 } // namespace kv
