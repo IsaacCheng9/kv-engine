@@ -318,9 +318,22 @@ TEST(DirectoryLockTest, MoveAssignmentReleasesPreviousDirectory) {
   const std::string second = second_dir.path().string();
 
   DirectoryLock lock(first);
-  lock = DirectoryLock(second);
+  // Keep the source alive, so that the release cannot come from its destructor.
+  DirectoryLock source(second);
+  lock = std::move(source);
   EXPECT_FALSE(rejection_message(first).has_value());
   EXPECT_TRUE(rejection_message(second).has_value());
+}
+
+TEST(DirectoryLockTest, SelfMoveAssignmentKeepsOwnership) {
+  const test::TempDir dir;
+  const std::string data_dir = dir.path().string();
+
+  DirectoryLock lock(data_dir);
+  // Go through a reference, as compilers warn about a direct self-move.
+  DirectoryLock &alias = lock;
+  lock = std::move(alias);
+  EXPECT_TRUE(rejection_message(data_dir).has_value());
 }
 
 TEST(DirectoryLockTest, DescriptorIsClosedOnExec) {

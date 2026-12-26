@@ -81,8 +81,10 @@ FileDescriptor::FileDescriptor(FileDescriptor &&other) noexcept
     : fd_(std::exchange(other.fd_, -1)) {}
 
 FileDescriptor &FileDescriptor::operator=(FileDescriptor &&other) noexcept {
-  // Swap, so that `other` closes the descriptor this object used to own.
-  std::swap(fd_, other.fd_);
+  // Swap with a local, which closes the previous descriptor on return. Emptying
+  // `other` first makes a self-move hand the descriptor straight back.
+  FileDescriptor incoming(std::move(other));
+  std::swap(fd_, incoming.fd_);
   return *this;
 }
 
