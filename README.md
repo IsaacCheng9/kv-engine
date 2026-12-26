@@ -83,14 +83,30 @@ see [Known Limitations](#known-limitations).
 Measured on M1 Max in Release build. Full numbers in
 [`docs/2026_05_05_grpc_with_scan_baseline.txt`](docs/2026_05_05_grpc_with_scan_baseline.txt).
 
-| Workload            |     Throughput | Latency (p50) | Notes                                                            |
-| ------------------- | -------------: | ------------: | ---------------------------------------------------------------- |
-| Memtable read       |   2.6M ops/sec |       0.33 µs | Hot in-memory path                                               |
-| SSTable read        |   114k ops/sec |       8.54 µs | Cached reader + Bloom filter + range pruning                     |
-| Negative lookup     |    73k ops/sec |      13.58 µs | All read-path optimisations short-circuit                        |
-| Write (`put`)       |    16k ops/sec |         42 µs | `fsync`-bound on the WAL                                         |
-| gRPC unary read     |   7.3k ops/sec |       ~130 µs | Loopback overhead vs direct in-process call                      |
-| gRPC streaming scan | ~117k rows/sec |   ~8.5 µs/row | ~15x amortisation vs unary (HTTP/2 framing paid once per stream) |
+| Workload            |    Throughput | Latency (p50) | Notes                                            |
+| ------------------- | ------------: | ------------: | ------------------------------------------------ |
+| Memtable read       |  2.6M ops/sec |       0.33 µs | Hot in-memory path                               |
+| SSTable read        |  114k ops/sec |       8.54 µs | Cached reader + range pruning, sequential keys   |
+| Negative lookup     |   73k ops/sec |      13.58 µs | Range pruning only, Bloom filter never reached   |
+| Write (`put`)       |   16k ops/sec |         42 µs | macOS `fsync` on the WAL, not power-loss durable |
+| gRPC unary read     |  7.3k ops/sec |        130 µs | Memtable read over loopback                      |
+| gRPC streaming scan | 117k rows/sec |    8.5 µs/row | 500 rows from the memtable, no SSTables          |
+
+These numbers are narrower than they look:
+
+- **Writes** – `fsync` on macOS does not flush the drive's cache. In a separate
+  check on an M5 Max, the same append with `F_FULLFSYNC` took about 3 ms, which
+  would cap power-loss-durable writes at around 330 puts/sec
+- **SSTable reads and negative lookups** – keys are inserted in order, so
+  SSTable ranges never overlap. Range pruning rejects every file on a miss, and
+  every file but the one holding the key on a hit, so the Bloom filter never
+  rules anything out
+- **Cost per SSTable** – pruning a file is not free. `get()` still formats its
+  path and does a hash lookup, at roughly 80 ns per SSTable on an M5 Max. A miss
+  pays this for every file, which is why it is slower than a hit
+- **Scans** – all 500 keys fit in the memtable. Reading 500 rows from a 20k-key
+  store with 11 SSTables took about 17 ms on an M5 Max, against 67 µs for the
+  in-process `scan` benchmark
 
 ## Architecture
 
@@ -210,11 +226,14 @@ value per key in `[start_key, end_key)` order.
 
 ### Why Server-Streaming for `Scan`
 
-Streaming RPCs amortise gRPC overhead: `grpc_scan` measures **~8.5 µs per row vs
-~130 µs per unary call.** Server-streaming pays the HTTP/2 framing cost once per
-stream rather than once per row, so the **per-operation gRPC tax shrinks ~15x
-for range queries.** This is the argument for using server-streaming `Scan` over
-a cursor-based unary API for `Scan`-shaped workloads.
+Server-streaming pays the cost of setting up and completing a call once per
+stream rather than once per row. Over loopback, `grpc_scan` measures **about
+8.5 µs per row, against about 130 µs for a unary `Get`** – roughly 15x less.
+
+That ratio is mostly transport overhead, because both benchmarks read only from
+the memtable. A scan over SSTables adds the cost of opening and reading every
+file. It also compares streaming with one call per row, not with a paginated
+unary API, which would spread the call overhead across rows too.
 
 ## Benchmarks
 
@@ -248,24 +267,21 @@ comparisons.
   Dominated by `fsync` cost on the WAL
 - **get_memtable** – reads served entirely from the memtable (no disk I/O).
   Best-case read path
-- **get_sstable** – reads served from SSTables on disk. Each level is scanned
-  from newest to oldest; key range pruning skips files that can't contain the
-  key, the Bloom filter short-circuits files whose filter rules the key out, and
-  an in-memory binary search locates the entry in the remaining candidates
-- **get_miss** – negative lookups for keys that were never inserted. Queries use
-  indices past the inserted range (`key_000000250000`...) so they share the
-  `"key_000000"` prefix with stored keys, exercising key range pruning and the
-  Bloom filter against a realistic miss workload rather than trivially-rejected
-  keys
-- **mixed_50_50** – 50% reads / 50% writes with deterministic key selection.
-  Production-like workload
-- **crash_recovery** – time to replay a populated WAL on engine startup. Each op
-  populates a fresh WAL, destroys the engine, and times the reopen. Measures the
-  cost of the durability guarantee after a simulated crash
-- **scan** – direct in-process range scan over a populated engine. Each op
-  drains 500 sorted `(key, value)` pairs into a vector via the `ScanIterator`'s
-  k-way merge across memtable + SSTables. Measures per-row iteration cost with
-  no transport overhead
+- **get_sstable** – reads of sequentially inserted keys, served almost entirely
+  from SSTables. Range pruning skips every file except the one holding the key,
+  then an in-memory binary search locates the entry
+- **get_miss** – lookups for keys past the inserted range (`key_000000250000`
+  onwards). Range pruning rejects every file, so this measures the cost of
+  walking the file list rather than the Bloom filter
+- **mixed_50_50** – 50% reads / 50% writes on random keys, with deterministic
+  selection. The only scenario with overlapping SSTable ranges, so the only one
+  where the Bloom filter can rule files out
+- **crash_recovery** – time to reopen an engine with 5,000 entries in its WAL,
+  after a clean shutdown rather than a real crash. Use the p50 (16.5 ms): the
+  reported 4 ops/sec also counts the 100k `put` calls that populate the WAL
+- **scan** – direct in-process range scan. Each op drains 500 sorted
+  `(key, value)` pairs from a 64 MiB memtable into a vector. No SSTables exist,
+  so it does not exercise the k-way merge across files
 - **grpc_put** / **grpc_get_memtable** / **grpc_scan** – same workloads as
   `put`, `get_memtable`, and `scan` but issued through the gRPC client to a
   loopback server. Difference vs the direct-call rows is the gRPC +
