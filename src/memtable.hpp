@@ -13,7 +13,16 @@ public:
   explicit Memtable(std::size_t max_size = 4 * 1024 * 1024);
 
   void put(const std::string &key, const std::string &value);
+  // Returns std::nullopt for both a missing key and a tombstone. Use lookup()
+  // when older data must stay hidden behind a tombstone.
   [[nodiscard]] std::optional<std::string> get(const std::string &key) const;
+  // Distinguishes the three states a key can be in, using the same nesting as
+  // SSTableReader::get():
+  //   Missing:   std::nullopt, so an older SSTable may still hold the key.
+  //   Tombstone: std::optional{std::nullopt}, so the key has been deleted.
+  //   Value:     std::optional{std::optional{"value"}}, which may be empty.
+  [[nodiscard]] std::optional<std::optional<std::string>>
+  lookup(const std::string &key) const;
   void remove(const std::string &key);
   void clear();
 
