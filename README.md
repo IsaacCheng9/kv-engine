@@ -2,30 +2,42 @@
 
 [![Test](https://github.com/IsaacCheng9/kv-engine/actions/workflows/test.yml/badge.svg)](https://github.com/IsaacCheng9/kv-engine/actions/workflows/test.yml)
 
-A C++23 LSM-tree key-value store with crash recovery and a gRPC API supporting
-point operations and server-streaming range scans.
+A C++23 LSM-tree key-value store with write-ahead logging and a gRPC API
+supporting point operations and server-streaming range scans.
 
-Modelled after LevelDB and RocksDB, with the LSM-tree design from O'Neil et al.
-(1996).
+Modelled on a small subset of LevelDB and RocksDB, with the LSM-tree design from
+O'Neil et al. (1996). WAL replay recovers from process crashes, except part-way
+through a flush or compaction, and nothing guarantees recovery from power loss –
+see [Known Limitations](#known-limitations).
 
 ## Key Features
 
-- **Write-ahead logging** – crash recovery via WAL replay with CRC32 integrity
-  checks and length-prefix framing
+- **Write-ahead logging** – every write is logged before it is acknowledged and
+  replayed on startup. Replay verifies a CRC32 per record and checks lengths
+  before allocating. At the first corrupt record, it truncates the log back to
+  the last valid one, discarding everything after it
+- **Bounded records** – keys over 1 MiB and values over 64 MiB are rejected with
+  `std::invalid_argument`. The gRPC server applies lower limits of 64 KiB and
+  1 MiB
+- **Single-writer directory lock** – `Engine` holds an exclusive `flock` on
+  `<data_dir>/LOCK`, so opening the same directory twice, from one process or
+  two, throws `kv::DirectoryInUseError`
 - **Sorted in-memory memtable** – `std::map`-backed structure with
   `std::shared_mutex` for concurrent reads and exclusive writes
 - **SSTable persistence** – sorted, immutable on-disk files with index blocks
   and footer for efficient point lookups
 - **Multi-level reads** – memtable first, then SSTables from newest to oldest
   with first match winning and tombstone semantics for deletes
-- **Levelled compaction** – background thread merges L0 SSTables into L1 with
-  fine-grained locking, so reads and flushes continue during compaction
+- **L0-to-L1 compaction** – once four L0 SSTables accumulate, a background
+  thread merges them into a new L1 file with fine-grained locking, so reads and
+  flushes continue during compaction
 - **SSTable reader cache** – parsed readers stay resident for each file's
   lifetime and serve concurrent `get()` callers via positioned reads,
   eliminating per-lookup open and index-parse cost
 - **Per-SSTable Bloom filter** – probabilistic membership test consulted before
-  the binary search on `get()`, short-circuiting lookups for keys guaranteed not
-  to be in the file (no false negatives, ~1% false positive rate)
+  the binary search on `get()`, short-circuiting lookups for keys that are not
+  in the file. Targets a 1% false positive rate, with no false negatives as long
+  as files are read by the same standard library that wrote them
 - **Key range pruning** – cached min/max keys let `get()` skip SSTables whose
   key range cannot contain the lookup key, avoiding the Bloom check and binary
   search entirely
@@ -33,9 +45,38 @@ Modelled after LevelDB and RocksDB, with the LSM-tree design from O'Neil et al.
   server-streaming, with snapshot semantics isolating in-flight scans from
   concurrent writes, flushes, and compactions
 
-### Planned Features
+## Known Limitations
 
-- Raft consensus for distributed replication across multiple nodes
+### Durability
+
+- **No power-loss guarantee** – the data directory is never synced after files
+  are created, renamed, or deleted, so those changes can be lost or reordered.
+  On macOS, `fsync` also leaves data in the drive's cache, which only
+  `F_FULLFSYNC` flushes
+- **Flushes are not atomic** – SSTables are written under their final name. A
+  crash part-way through a flush can stop the engine reopening until the partial
+  file is deleted, although the WAL still holds its data
+- **Compactions are not atomic** – there is no manifest recording which files
+  are live. A crash part-way through a merge can leave a `compact_tmp_*.dat`
+  file that the next compaction appends to, which can corrupt its output, so
+  delete these files before reopening
+- **No SSTable checksums** – only the WAL detects corruption
+- **SSTables are not portable** – Bloom filters persist bits derived from
+  `std::hash`, which differs between standard libraries. Reading a file with a
+  different one can report existing keys as missing
+
+### Scaling
+
+- **L1 is never compacted** – L1 files can overlap, their number grows without
+  limit, and tombstones and the values they shadow in other L1 files are kept
+  forever
+- **One open file descriptor per SSTable** – at the process limit, writes throw,
+  or the process aborts if the compaction thread hits it first
+- **Every key is held in memory** – each SSTable's full index stays resident
+- **Scans are expensive to start** – `scan()` copies the memtable and opens a
+  fresh reader for every SSTable while holding `state_mutex_`, which blocks
+  flushes and compactions from publishing. It then reads each file from the
+  beginning to reach `start_key`
 
 ## Performance
 
@@ -61,7 +102,7 @@ flowchart TD
     engine -->|writes / reads| memtable[Memtable<br/>sorted in-memory]
     engine -->|scan creates| snapshot[Scan Snapshot<br/>memtable copy + SSTable readers]
     memtable -->|flush when full| l0[L0 SSTables<br/>overlapping key ranges]
-    l0 -->|background compaction| l1[L1 SSTables<br/>merged, deduplicated]
+    l0 -->|background compaction| l1[L1 SSTables<br/>merged from L0, may overlap]
     engine -.point reads.-> l0
     engine -.point reads.-> l1
     snapshot -.range reads.-> l0
@@ -127,9 +168,9 @@ Schema lives in `proto/kv/v1/kv.proto`.
 
 The server creates `--data-dir` if it doesn't exist and serves on
 `localhost:port`, where the port must be 1–65535. It exits with an error if the
-port is already in use rather than sharing it with another server. `SIGINT` and
-`SIGTERM` trigger a graceful shutdown with a 5-second deadline for in-flight
-RPCs.
+port or data directory is already in use rather than sharing it with another
+server. `SIGINT` and `SIGTERM` trigger a graceful shutdown with a 5-second
+deadline for in-flight RPCs.
 
 ### Client Usage
 
