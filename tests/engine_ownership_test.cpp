@@ -6,18 +6,29 @@
 //     is in the same process or another one
 //   - The failed open leaves every file in the directory unchanged
 //   - Destroying the owning Engine releases the directory
+//   - The rejection names the owner's PID when the LOCK file holds a valid one
+#include "directory_lock.hpp"
 #include "engine.hpp"
 #include "test_utils.hpp"
 #include <cstdint>
 #include <cstdlib>
+#include <fcntl.h>
 #include <filesystem>
+#include <format>
+#include <fstream>
 #include <gtest/gtest.h>
+#include <iterator>
 #include <map>
+#include <optional>
 #include <stdexcept>
 #include <string>
+#include <string_view>
+#include <sys/stat.h>
 #include <sys/wait.h>
+#include <system_error>
 #include <type_traits>
 #include <unistd.h>
+#include <utility>
 
 namespace kv {
 
@@ -38,6 +49,29 @@ snapshot_files(const std::filesystem::path &dir) {
   }
   return files;
 }
+
+std::string read_file(const std::string &path) {
+  std::ifstream file(path, std::ios::binary);
+  return {std::istreambuf_iterator<char>(file), {}};
+}
+
+// Replace the contents of `path` in place, keeping the same inode so that any
+// lock held on the file still applies.
+void write_file(const std::string &path, std::string_view contents) {
+  std::ofstream file(path, std::ios::binary | std::ios::trunc);
+  file << contents;
+}
+
+// Try to lock `data_dir` and return the DirectoryInUseError message, or nullopt
+// if the lock was acquired.
+std::optional<std::string> rejection_message(const std::string &data_dir) {
+  try {
+    const DirectoryLock lock(data_dir);
+  } catch (const DirectoryInUseError &e) { return e.what(); }
+  return std::nullopt;
+}
+
+std::string current_pid_line() { return std::format("{}\n", getpid()); }
 
 TEST(EngineOwnershipTest, SecondEngineInSameProcessIsRejected) {
   const test::TempDir dir;
@@ -126,6 +160,146 @@ TEST(EngineOwnershipTest, SecondEngineInChildProcessIsRejected) {
   ASSERT_TRUE(WIFEXITED(status)) << "Child did not exit normally";
   EXPECT_EQ(WEXITSTATUS(status), rejected)
       << "1 means the child opened the directory, 2 means another error";
+}
+
+TEST(EngineOwnershipTest, FailedStartupReleasesDirectory) {
+  const test::TempDir dir;
+  const std::string data_dir = dir.path().string();
+  // A directory in place of the WAL file makes opening it fail, which happens
+  // after the lock has been acquired.
+  std::filesystem::create_directory(dir.file("wal.log"));
+  EXPECT_THROW(Engine unusable(data_dir), std::runtime_error);
+  ASSERT_TRUE(std::filesystem::exists(dir.file("LOCK")));
+
+  EXPECT_NO_THROW(const DirectoryLock lock(data_dir));
+}
+
+TEST(DirectoryLockTest, RejectionNamesDirectoryAndOwnerPid) {
+  const test::TempDir dir;
+  const std::string data_dir = dir.path().string();
+
+  const DirectoryLock owner(data_dir);
+  EXPECT_EQ(read_file(dir.file("LOCK")), current_pid_line());
+
+  EXPECT_EQ(rejection_message(data_dir),
+            std::format("Data directory '{}' is already in use (owner PID {})",
+                        data_dir, getpid()));
+}
+
+TEST(DirectoryLockTest, RejectionToleratesInvalidPid) {
+  const test::TempDir dir;
+  const std::string data_dir = dir.path().string();
+  const DirectoryLock owner(data_dir);
+
+  const std::string too_large(100, '9');
+  for (const std::string_view contents :
+       {"", "\n", "garbage\n", "123abc\n", "-5\n", "0\n", too_large.c_str()}) {
+    SCOPED_TRACE(std::format("LOCK contains '{}'", contents));
+    write_file(dir.file("LOCK"), contents);
+
+    EXPECT_EQ(
+        rejection_message(data_dir),
+        std::format("Data directory '{}' is already in use (owner PID unknown)",
+                    data_dir));
+    // The rejected opener must not repair or replace the owner's file.
+    EXPECT_EQ(read_file(dir.file("LOCK")), contents);
+  }
+}
+
+TEST(DirectoryLockTest, DeadOwnerDoesNotBlockNextOwner) {
+  const test::TempDir dir;
+  const std::string data_dir = dir.path().string();
+
+  // Exit without running destructors, as a crashed owner would.
+  const pid_t pid = fork();
+  ASSERT_NE(pid, -1) << "fork failed";
+  if (pid == 0) {
+    try {
+      const DirectoryLock lock(data_dir);
+      _exit(0);
+    } catch (...) { _exit(1); }
+  }
+  int status = 0;
+  ASSERT_EQ(waitpid(pid, &status, 0), pid);
+  ASSERT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+  ASSERT_EQ(read_file(dir.file("LOCK")), std::format("{}\n", pid));
+
+  const DirectoryLock lock(data_dir);
+  EXPECT_EQ(read_file(dir.file("LOCK")), current_pid_line());
+}
+
+TEST(DirectoryLockTest, LongerStaleContentIsFullyReplaced) {
+  const test::TempDir dir;
+  write_file(dir.file("LOCK"), std::string(100, '9') + "\nstale line\n");
+
+  const DirectoryLock lock(dir.path().string());
+  EXPECT_EQ(read_file(dir.file("LOCK")), current_pid_line());
+}
+
+TEST(DirectoryLockTest, ReleaseKeepsLockFile) {
+  const test::TempDir dir;
+  { const DirectoryLock lock(dir.path().string()); }
+  EXPECT_TRUE(std::filesystem::exists(dir.file("LOCK")));
+}
+
+TEST(DirectoryLockTest, MoveTransfersOwnership) {
+  const test::TempDir dir;
+  const std::string data_dir = dir.path().string();
+  static_assert(!std::is_copy_constructible_v<DirectoryLock>);
+  static_assert(!std::is_copy_assignable_v<DirectoryLock>);
+
+  {
+    std::optional<DirectoryLock> source(std::in_place, data_dir);
+    const DirectoryLock target(std::move(*source));
+    // Destroying the moved-from lock must not release the directory.
+    source.reset();
+    EXPECT_TRUE(rejection_message(data_dir).has_value());
+  }
+  EXPECT_FALSE(rejection_message(data_dir).has_value());
+}
+
+TEST(DirectoryLockTest, MoveAssignmentReleasesPreviousDirectory) {
+  const test::TempDir first_dir;
+  const test::TempDir second_dir;
+  const std::string first = first_dir.path().string();
+  const std::string second = second_dir.path().string();
+
+  DirectoryLock lock(first);
+  lock = DirectoryLock(second);
+  EXPECT_FALSE(rejection_message(first).has_value());
+  EXPECT_TRUE(rejection_message(second).has_value());
+}
+
+TEST(DirectoryLockTest, DescriptorIsClosedOnExec) {
+  const test::TempDir dir;
+  const DirectoryLock lock(dir.path().string());
+  struct stat lock_file {};
+  ASSERT_EQ(stat(dir.file("LOCK").c_str(), &lock_file), 0);
+
+  // Find the lock's descriptor by inode, as DirectoryLock does not expose it.
+  // New descriptors take the lowest free number, so it is within this range.
+  int matches = 0;
+  for (int fd = 0; fd < 1024; ++fd) {
+    struct stat open_file {};
+    if (fstat(fd, &open_file) == 0 && open_file.st_dev == lock_file.st_dev &&
+        open_file.st_ino == lock_file.st_ino) {
+      ++matches;
+      EXPECT_TRUE(fcntl(fd, F_GETFD) & FD_CLOEXEC);
+    }
+  }
+  EXPECT_EQ(matches, 1);
+}
+
+TEST(DirectoryLockTest, MissingDirectoryIsNotReportedAsInUse) {
+  const test::TempDir dir;
+  try {
+    const DirectoryLock lock(dir.file("missing"));
+    FAIL() << "Locked a directory that does not exist";
+  } catch (const std::system_error &e) {
+    EXPECT_EQ(e.code(), std::errc::no_such_file_or_directory);
+    EXPECT_NE(std::string(e.what()).find(dir.file("missing/LOCK")),
+              std::string::npos);
+  }
 }
 
 } // namespace

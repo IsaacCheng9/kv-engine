@@ -1,0 +1,105 @@
+#include "directory_lock.hpp"
+#include "io_utils.hpp"
+#include <array>
+#include <cerrno>
+#include <charconv>
+#include <fcntl.h>
+#include <format>
+#include <optional>
+#include <string>
+#include <sys/file.h>
+#include <sys/types.h>
+#include <system_error>
+#include <unistd.h>
+#include <utility>
+
+namespace {
+
+int open_lock_file(const std::string &path) {
+  // Omit O_TRUNC, since the file may belong to a live owner until flock()
+  // says otherwise. O_CLOEXEC stops an exec'd child from inheriting the
+  // descriptor, which would keep the directory locked after the owner exits.
+  const int fd = ::open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+  if (fd == -1) {
+    const int error = errno;
+    throw std::system_error(error, std::generic_category(),
+                            std::format("Failed to open '{}'", path));
+  }
+  return fd;
+}
+
+// Return the PID on the first line of the lock file, or nullopt if there isn't
+// a valid one. Never throws on a failed read, because the PID only improves an
+// error message and must not replace the contention error with another one.
+std::optional<pid_t> read_owner_pid(int fd) {
+  std::array<char, 32> buffer;
+  const ssize_t size = ::read(fd, buffer.data(), buffer.size());
+  if (size <= 0) {
+    return std::nullopt;
+  }
+
+  pid_t pid = 0;
+  const char *end = buffer.data() + size;
+  const auto [parsed_end, error] = std::from_chars(buffer.data(), end, pid);
+  const bool is_whole_line = parsed_end == end || *parsed_end == '\n';
+  if (error != std::errc{} || !is_whole_line || pid <= 0) {
+    return std::nullopt;
+  }
+  return pid;
+}
+
+} // namespace
+
+namespace kv {
+
+FileDescriptor::~FileDescriptor() {
+  if (fd_ != -1) {
+    ::close(fd_);
+  }
+}
+
+FileDescriptor::FileDescriptor(FileDescriptor &&other) noexcept
+    : fd_(std::exchange(other.fd_, -1)) {}
+
+FileDescriptor &FileDescriptor::operator=(FileDescriptor &&other) noexcept {
+  // Swap, so that `other` closes the descriptor this object used to own.
+  std::swap(fd_, other.fd_);
+  return *this;
+}
+
+DirectoryLock::DirectoryLock(const std::string &data_dir)
+    : fd_(open_lock_file(data_dir + "/LOCK")) {
+  // Use flock() rather than fcntl() record locks. The latter belong to the
+  // process, so a second owner in the same process would also succeed.
+  while (::flock(fd_.get(), LOCK_EX | LOCK_NB) == -1) {
+    const int error = errno;
+    if (error == EINTR) {
+      continue;
+    }
+    if (error == EWOULDBLOCK) {
+      const auto pid = read_owner_pid(fd_.get());
+      throw DirectoryInUseError(
+          std::format("Data directory '{}' is already in use ({})", data_dir,
+                      pid ? std::format("owner PID {}", *pid)
+                          : std::string("owner PID unknown")));
+    }
+    throw std::system_error(error, std::generic_category(),
+                            std::format("Failed to lock '{}/LOCK'", data_dir));
+  }
+
+  // Truncate first so that no tail of a longer stale entry survives. A rejected
+  // opener reading in between sees an empty file and reports an unknown PID.
+  if (::ftruncate(fd_.get(), 0) == -1) {
+    const int error = errno;
+    throw std::system_error(
+        error, std::generic_category(),
+        std::format("Failed to truncate '{}/LOCK'", data_dir));
+  }
+  const std::string pid_line = std::format("{}\n", ::getpid());
+  write_all(fd_.get(), pid_line.data(), pid_line.size());
+
+  // Leave the file in place on release. Unlinking it would let one opener lock
+  // the removed file while another creates and locks a new one.
+}
+
+} // namespace kv
