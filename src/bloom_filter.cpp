@@ -102,6 +102,20 @@ BloomFilter BloomFilter::deserialise(std::span<const uint8_t> data) {
   std::size_t num_hashes;
   std::memcpy(&num_bits, data.data() + 0, 8);
   std::memcpy(&num_hashes, data.data() + 8, 8);
+
+  // might_contain() takes hashes modulo num_bits and indexes the bit array with
+  // the result, so a zero or oversized num_bits would divide by zero or read
+  // out of bounds. Without any hashes it would match every key.
+  if (num_bits == 0 || num_hashes == 0) {
+    throw std::runtime_error("Bloom filter has no bits or no hashes");
+  }
+  // Round up by testing the remainder, as num_bits + 7 could overflow.
+  const std::size_t byte_count = num_bits / 8 + (num_bits % 8 != 0 ? 1 : 0);
+  if (data.size() - 16 != byte_count) {
+    throw std::runtime_error(
+        "Bloom filter bit array does not match its header");
+  }
+
   std::vector<uint8_t> bits(data.begin() + 16, data.end());
   return BloomFilter(num_bits, num_hashes, std::move(bits));
 }

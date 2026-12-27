@@ -21,7 +21,9 @@ public:
 
   // Serialise the filter's state to a byte array for on-disk storage.
   [[nodiscard]] std::vector<uint8_t> serialise() const;
-  // Reconstruct a Bloom filter from its serialised byte array form.
+  // Reconstruct a Bloom filter from its serialised byte array form. Throws
+  // `std::runtime_error` if the header is missing or inconsistent with the bit
+  // array.
   [[nodiscard]] static BloomFilter deserialise(std::span<const uint8_t> data);
 
 private:
