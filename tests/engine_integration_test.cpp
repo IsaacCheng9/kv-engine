@@ -5,6 +5,7 @@
 // that those tests don't reach.
 #include "engine.hpp"
 #include "test_utils.hpp"
+#include <cstddef>
 #include <gtest/gtest.h>
 #include <string>
 
@@ -169,6 +170,27 @@ TEST(EngineIntegrationTest, TombstoneInNewerSSTableShadowsLiveValueInOlder) {
   {
     Engine reopened_engine(temp_dir);
     EXPECT_EQ(reopened_engine.get("key1"), std::nullopt);
+  }
+}
+
+// On reopen, WAL replay rebuilds the tombstone in the memtable above the
+// flushed value, so a deleted key must stay deleted across a restart.
+TEST(EngineIntegrationTest, ReplayedTombstoneShadowsOlderSSTableValue) {
+  const test::TempDir dir;
+  const std::string temp_dir = dir.path().string();
+  // 10 bytes: put("key1", "value1") flushes, and remove("key1") stays in the
+  // memtable and the WAL.
+  constexpr std::size_t flush_on_ten_bytes = 10;
+
+  {
+    Engine engine(temp_dir, flush_on_ten_bytes);
+    engine.put("key1", "value1");
+    engine.remove("key1");
+  }
+
+  {
+    Engine reopened(temp_dir, flush_on_ten_bytes);
+    EXPECT_EQ(reopened.get("key1"), std::nullopt);
   }
 }
 
