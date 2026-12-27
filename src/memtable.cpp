@@ -25,13 +25,20 @@ void Memtable::put(const std::string &key, const std::string &value) {
 }
 
 std::optional<std::string> Memtable::get(const std::string &key) const {
+  return lookup(key).value_or(std::nullopt);
+}
+
+std::optional<std::optional<std::string>>
+Memtable::lookup(const std::string &key) const {
   std::shared_lock lock(mutex_);
 
   auto it = data_.find(key);
-  if (it != data_.end()) {
-    return it->second;
+  if (it == data_.end()) {
+    return std::nullopt;
   }
-  return std::nullopt;
+  // The outer optional is always engaged here, so a tombstone comes back as an
+  // engaged optional holding std::nullopt.
+  return it->second;
 }
 
 void Memtable::remove(const std::string &key) {
