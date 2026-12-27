@@ -1,9 +1,26 @@
 #include "bloom_filter.hpp"
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
 #include <gtest/gtest.h>
+#include <stdexcept>
+#include <string>
+#include <vector>
 
 namespace kv {
 
 namespace {
+
+// Build a serialised filter with the given header fields and a zeroed bit
+// array of `byte_count` bytes, whether or not they are consistent.
+std::vector<uint8_t> serialised_filter(uint64_t num_bits, uint64_t num_hashes,
+                                       std::size_t byte_count) {
+  std::vector<uint8_t> bytes(sizeof(num_bits) + sizeof(num_hashes) +
+                             byte_count);
+  std::memcpy(bytes.data(), &num_bits, sizeof(num_bits));
+  std::memcpy(bytes.data() + sizeof(num_bits), &num_hashes, sizeof(num_hashes));
+  return bytes;
+}
 
 TEST(BloomFilterTest, AddedKeysAreRecognised) {
   BloomFilter filter(1000, 0.1);
@@ -94,6 +111,47 @@ TEST(BloomFilterTest, SerialiseDeserialiseRoundTrip) {
   // Serialising the reconstructed filter should give byte-identical output,
   // which proves the internal state (num_bits_, num_hashes_, bits_) was
   // restored exactly, not just equivalently.
+}
+
+TEST(BloomFilterTest, DeserialiseRejectsIncompleteHeader) {
+  auto bytes = serialised_filter(8, 1, 0);
+  bytes.pop_back();
+  EXPECT_THROW((void)BloomFilter::deserialise(bytes), std::runtime_error);
+  EXPECT_THROW((void)BloomFilter::deserialise({}), std::runtime_error);
+}
+
+TEST(BloomFilterTest, DeserialiseRejectsZeroBits) {
+  EXPECT_THROW((void)BloomFilter::deserialise(serialised_filter(0, 1, 0)),
+               std::runtime_error);
+  EXPECT_THROW((void)BloomFilter::deserialise(serialised_filter(0, 1, 1)),
+               std::runtime_error);
+}
+
+TEST(BloomFilterTest, DeserialiseRejectsZeroHashes) {
+  EXPECT_THROW((void)BloomFilter::deserialise(serialised_filter(8, 0, 1)),
+               std::runtime_error);
+}
+
+TEST(BloomFilterTest, DeserialiseRejectsMismatchedBitArray) {
+  // Nine bits need two bytes, so one and three are both wrong.
+  EXPECT_THROW((void)BloomFilter::deserialise(serialised_filter(9, 1, 1)),
+               std::runtime_error);
+  EXPECT_THROW((void)BloomFilter::deserialise(serialised_filter(9, 1, 3)),
+               std::runtime_error);
+  // Rounding UINT64_MAX up to whole bytes with (num_bits + 7) / 8 wraps to 0,
+  // which would match an empty bit array.
+  EXPECT_THROW(
+      (void)BloomFilter::deserialise(serialised_filter(UINT64_MAX, 1, 0)),
+      std::runtime_error);
+}
+
+TEST(BloomFilterTest, DeserialiseAcceptsWholeAndPartialBytes) {
+  for (uint64_t num_bits : {1, 7, 8, 9, 16}) {
+    SCOPED_TRACE(num_bits);
+    const auto filter = BloomFilter::deserialise(
+        serialised_filter(num_bits, 1, num_bits <= 8 ? 1 : 2));
+    EXPECT_FALSE(filter.might_contain("key"));
+  }
 }
 } // namespace
 } // namespace kv
